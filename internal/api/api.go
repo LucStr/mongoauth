@@ -22,9 +22,10 @@ type Discovery struct {
 	// DetailsType is the authorization_details type a token's rows must have.
 	DetailsType string `json:"details_type"`
 	// CLIClientID is the public client a person's browser login uses; empty when serve sets none.
-	CLIClientID string   `json:"cli_client_id,omitempty"`
-	Databases   []string `json:"databases"`
-	AccessHelp  string   `json:"access_help,omitempty"`
+	CLIClientID string `json:"cli_client_id,omitempty"`
+	// Databases are public so that a client can offer or check a write:<db> request before it has a token.
+	Databases  []string `json:"databases"`
+	AccessHelp string   `json:"access_help,omitempty"`
 }
 
 // Access is the profiles the token may open. While one of them is temporarily unavailable the answer

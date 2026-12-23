@@ -570,3 +570,18 @@ func TestDiscover(t *testing.T) {
 		}
 	}
 }
+
+// TestKeychainKey: a login is not shared with a config that asks for something else.
+func TestKeychainKey(t *testing.T) {
+	base := TokenConfig{Issuer: "https://i", ClientID: "c", Resource: "r", AuthorizationDetails: []byte(`[{"actions":["read"]}]`)}
+	write, other := base, base
+	write.AuthorizationDetails, other.Resource = []byte(`[{"actions":["write"]}]`), "other"
+	keys := map[string]bool{KeychainKey("prod", base): true, KeychainKey("prod", write): true, KeychainKey("prod", other): true, KeychainKey("test", base): true}
+	if len(keys) != 4 {
+		t.Errorf("shared keys: %v", keys)
+	}
+	c, err := newBrowserSource("prod", base, Options{Log: slog.New(slog.DiscardHandler)})
+	if err != nil || c.key != KeychainKey("prod", base) {
+		t.Errorf("logout would look elsewhere than login: %v", err)
+	}
+}

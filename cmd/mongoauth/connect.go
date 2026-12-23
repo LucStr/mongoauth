@@ -20,23 +20,25 @@ import (
 const defaultCallbackPort = 8250
 
 // configPath picks connect.yaml: --config, then $MONGOAUTH_CONFIG, then the user config directory.
-func configPath(flagValue string) string {
+func configPath(flagValue string) (string, error) {
 	if flagValue != "" {
-		return flagValue
+		return flagValue, nil
 	}
 	if env := os.Getenv("MONGOAUTH_CONFIG"); env != "" {
-		return env
+		return env, nil
 	}
-	if dir, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(dir, "mongoauth", "connect.yaml")
-	}
-	return "connect.yaml"
+	dir, err := os.UserConfigDir()
+	return filepath.Join(dir, "mongoauth", "connect.yaml"), err
 }
 
 func newLog() *slog.Logger { return slog.New(slog.NewTextHandler(os.Stderr, nil)) }
 
-// loadConnect reads and validates a mongoauth connect.yaml.
-func loadConnect(path string) (*connect.File, error) {
+// loadConnect reads and validates the connect.yaml that configPath picks.
+func loadConnect(flagValue string) (*connect.File, error) {
+	path, err := configPath(flagValue)
+	if err != nil {
+		return nil, err
+	}
 	f, err := connect.LoadFile(path)
 	if err != nil {
 		return nil, err
@@ -52,7 +54,7 @@ func connectCmd(args []string) error {
 	path := fs.String("config", "", "connect.yaml (default $MONGOAUTH_CONFIG, else the user config directory)")
 	_ = fs.Parse(args)
 
-	f, err := loadConnect(configPath(*path))
+	f, err := loadConnect(*path)
 	if err != nil {
 		return err
 	}
@@ -104,7 +106,7 @@ func lsCmd(args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ExitOnError)
 	path := fs.String("config", "", "connect.yaml")
 	_ = fs.Parse(args)
-	f, err := loadConnect(configPath(*path))
+	f, err := loadConnect(*path)
 	if err != nil {
 		return err
 	}
@@ -136,7 +138,7 @@ func loginCmd(args []string, logout bool) error {
 	fs := flag.NewFlagSet(verb, flag.ExitOnError)
 	path := fs.String("config", "", "connect.yaml")
 	_ = fs.Parse(args)
-	f, err := loadConnect(configPath(*path))
+	f, err := loadConnect(*path)
 	if err != nil {
 		return err
 	}

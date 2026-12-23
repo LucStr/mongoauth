@@ -40,9 +40,8 @@ func (p *proxyUnderTest) profiles(t *testing.T) string {
 	return strings.Join(open, " ")
 }
 
-// TestReadiness: a login that is wrong, too broad or too narrow keeps a new process unready; after
-// the grace it serves without that profile and opens it once the login is right, and it never turns
-// ready while no profile works.
+// TestReadiness: a bad login keeps a new process unready; after the grace it serves without that
+// profile, opens it once the login is right, and never turns ready while no profile works.
 func TestReadiness(t *testing.T) {
 	if shared == nil {
 		t.Skip("needs Docker; skipped with -short")
@@ -176,7 +175,8 @@ func TestReadiness(t *testing.T) {
 	})
 }
 
-// TestTemporaryRefusals: clients take a 4xx as final, so everything that passes by itself is a 503.
+// TestTemporaryRefusals: clients take 400, 401, 403 and 404 as final, so a state of serve that passes by
+// itself is a 503.
 func TestTemporaryRefusals(t *testing.T) {
 	tests := []struct {
 		name   string

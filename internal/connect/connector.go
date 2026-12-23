@@ -1,6 +1,5 @@
-// Package connect is `mongoauth connect` and the commands around it: the yaml format, database
-// tokens from a browser login or a file, the loopback listeners that forward MongoDB clients to a
-// mongoauth serve, and the per-user service that runs them.
+// Package connect is the connector: connect.yaml, database tokens from a browser login or a file, and
+// the loopback listeners that forward MongoDB clients to a mongoauth serve.
 package connect
 
 import (
@@ -130,9 +129,8 @@ func (c *Connector) Env(name string) *Env {
 	return nil
 }
 
-// LogIn gets a token for every environment with a browser login, which opens the browser where the
-// stored one does not do. Clients' connections never do: a driver retries in the background, and each
-// retry would open a window.
+// LogIn opens the browser for every browser login without a usable stored one. Clients' connections
+// never do: a driver retries in the background, and each retry would open a window.
 func (c *Connector) LogIn(ctx context.Context) {
 	for _, e := range c.envs {
 		if !e.Browser || ctx.Err() != nil {
@@ -229,7 +227,12 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 	defer cancel()
 	tok, err := e.Tokens.TokenWithoutLogin(setup)
 	if err != nil {
-		refuse(wire.AuthenticationFailed, "mongoauth connect: "+err.Error())
+		// Only a login or a token file that a person must renew is a failed login; the rest passes by itself.
+		code := wire.HostUnreachable
+		if !e.Browser || errors.Is(err, ErrLoginRequired) {
+			code = wire.AuthenticationFailed
+		}
+		refuse(code, "mongoauth connect: "+err.Error())
 		return
 	}
 	up, br, err := e.open(setup, profile, tok)

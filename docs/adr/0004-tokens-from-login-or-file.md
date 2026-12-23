@@ -8,4 +8,4 @@ The keychain decides which login a running connector uses. `ls`, `login` and `lo
 
 Only the issuer's `invalid_grant` asks for a new login. Any other failure to refresh passes by itself, so it opens no browser and leaves the stored token alone.
 
-The login code and the refresh token go only to https addresses, and only of an issuer whose discovery names itself as configured; redirects are not followed. Any process that reaches a local port acts as its owner, so listeners must be numeric loopback addresses.
+The login code and the refresh token go only to https addresses, and only of an issuer whose discovery names itself as configured; redirects are not followed. Any process that reaches a local port, one of another account included, acts as its owner, so listeners must be numeric loopback addresses.

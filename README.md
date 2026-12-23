@@ -34,7 +34,7 @@ mongoauth ls                                   # what you may open, with the loc
 mongosh 'mongodb://127.0.0.1:27117/?directConnection=true&maxPoolSize=10&serverSelectionTimeoutMS=5000'
 ```
 
-The refresh token goes into the OS keychain. An agent uses a token file instead, and can have a `write:<db>` listener next to the reading one: see [`examples/connect.yaml`](examples/connect.yaml). Anything running as you can use the local ports and so your access.
+The refresh token goes into the OS keychain. An agent uses a token file instead, and can have a `write:<db>` listener next to the reading one: see [`examples/connect.yaml`](examples/connect.yaml). Every process that can reach a local port gets your access, other accounts on the same machine included: do not run the connector on a shared host.
 
 ## Quickstart: on a server
 
@@ -43,11 +43,11 @@ The refresh token goes into the OS keychain. An agent uses a token file instead,
 3. Run it, as **one replica**:
 
 ```
-docker run -v /etc/mongoauth:/etc/mongoauth -p 8443:8443 -p 8080:8080 \
+docker run -v /etc/mongoauth:/etc/mongoauth -p 8443:8443 -p 127.0.0.1:8080:8080 \
   ghcr.io/lucstr/mongoauth:<version> serve --config /etc/mongoauth/config.yaml
 ```
 
-The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.
+The health port has no authentication, and `/readyz` names members and failed checks: keep it private. The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.
 
 Binaries for macOS and Linux (amd64, arm64) are attached to each [release](https://github.com/LucStr/mongoauth/releases). On macOS download them with `curl`, or run `xattr -d com.apple.quarantine mongoauth`.
 

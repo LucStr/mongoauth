@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,9 +166,11 @@ func checkListen(addr string) error {
 	return nil
 }
 
-// KeychainKey names an environment's refresh token in the OS keychain.
+// KeychainKey names an environment's refresh token in the OS keychain. What the login asks for is part
+// of it: a refresh token keeps its grant, and another config's may be broader.
 func KeychainKey(name string, t TokenConfig) string {
-	return "env/" + name + " " + t.Issuer + " " + t.ClientID
+	asked := sha256.Sum256([]byte(t.Resource + "\n" + t.Scope + "\n" + string(t.AuthorizationDetails)))
+	return fmt.Sprintf("env/%s %s %s %x", name, t.Issuer, t.ClientID, asked[:8])
 }
 
 // Save writes connect.yaml through a temporary file, readable by the owner only.
@@ -206,9 +209,8 @@ type AddOptions struct {
 	Listen string
 }
 
-// AddEnv writes environment name, reached at server, from serve's discovery: a browser login that
-// asks for reading, and a listener for it. An environment whose token source or issuer would change
-// is refused without Force.
+// AddEnv writes environment name from serve's discovery: a browser login that asks for reading, and a
+// listener for it. One whose token source or issuer would change is refused without Force.
 func AddEnv(f *File, name, server string, d *api.Discovery, o AddOptions) error {
 	if name == "" || strings.Contains(name, "/") {
 		return fmt.Errorf("environment name %q must be non-empty without '/'", name)

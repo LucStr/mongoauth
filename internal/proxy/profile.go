@@ -149,9 +149,8 @@ const (
 	retryGrowth = 10
 )
 
-// watch checks p until ctx ends: closed until the first pass, then closed only after
-// failuresToRefuse rejections in a row; one pass opens it again. A member that cannot be reached or
-// changes role proves nothing about p, so an open profile then stays open and is checked again soon.
+// watch checks p until ctx ends: one pass opens it, failuresToRefuse rejections in a row close it. A
+// member that cannot be reached or changes role proves nothing about p, so that is only retried.
 func (s *Server) watch(ctx context.Context, p *profile) {
 	if p.loginErr != nil {
 		p.set(false, p.loginErr)

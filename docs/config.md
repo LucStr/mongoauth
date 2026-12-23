@@ -117,6 +117,7 @@ On SIGTERM or SIGINT serve stops accepting, gives plain requests 5 s and cuts ev
 - `environments.<env>.server`: serve's `https://` URL; `serverCA`: a PEM file to trust instead of the system roots, also at the top level.
 - `environments.<env>.token`: `login: browser` with `issuer`, `clientId`, `resource`, `authorizationDetails` and optionally `scope`; or `file` with `field` (the JSON field; without it the file is the raw token) and `statusFile`, whose text explains a missing or expired token to the client.
 - `listeners: [{listen, env, profile}]`: numeric loopback addresses with a port other than 27017, each used once.
+- A stored login belongs to the environment's name, issuer, client, `resource`, `scope` and `authorizationDetails`. Changing one of them needs a new login, since a refresh token keeps its grant.
 - `callbackPort` (default `8250`): loopback port of the browser login redirect; `0` picks a free one.
 
 The URI of a listener is `mongodb://<listen>/?directConnection=true&maxPoolSize=10&serverSelectionTimeoutMS=5000`; `mongoauth connect` logs it and `mongoauth ls` prints it.

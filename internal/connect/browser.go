@@ -68,8 +68,9 @@ func newBrowserSource(env string, cfg TokenConfig, o Options) (*browserSource, e
 	if err := json.Compact(&details, cfg.AuthorizationDetails); err != nil {
 		return nil, fmt.Errorf("token.authorizationDetails: %w", err)
 	}
+	key := KeychainKey(env, cfg)
 	cfg.Scope = cmp.Or(cfg.Scope, LoginScope)
-	return &browserSource{env: env, key: KeychainKey(env, cfg), cfg: cfg, details: details.String(), opts: o, log: o.Log.With("env", env)}, nil
+	return &browserSource{env: env, key: key, cfg: cfg, details: details.String(), opts: o, log: o.Log.With("env", env)}, nil
 }
 
 // Login runs the browser login now. It never uses the stored token, which stays until the new one
@@ -104,7 +105,7 @@ func (c *browserSource) TokenWithoutLogin(ctx context.Context) (string, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", fmt.Errorf("the login to %s is still being refreshed; try again", c.env)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

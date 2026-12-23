@@ -20,8 +20,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
-// TestDecisions: what each token may open, by profile list and by the answer of /v1/connect. A
-// granted profile answers 426 to a request without the upgrade headers.
+// TestDecisions: what each token may open, by profile list and by the answer of /v1/connect.
 func TestDecisions(t *testing.T) {
 	p := startServe(t, nil)
 	row := mongotest.Row
@@ -93,6 +92,16 @@ func TestDecisions(t *testing.T) {
 	var refused api.Error
 	if status := p.get(t, api.ConnectPath+"?profile=read", "", &refused); status != http.StatusUnauthorized {
 		t.Errorf("no token: %d %s", status, refused.Error)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://localhost:"+port(p.addr)+api.ConnectPath+"?profile=read", nil)
+	req.Header.Set("Authorization", "Bearer "+shared.Issuer.Token(mongotest.Claims{}))
+	resp, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: shared.ClientTLS()}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUpgradeRequired || resp.Header.Get("Upgrade") != api.Protocol {
+		t.Errorf("without the upgrade headers: %d, Upgrade %q", resp.StatusCode, resp.Header.Get("Upgrade"))
 	}
 	if status := p.get(t, "/metrics", "", &refused); status != http.StatusNotFound || refused.Error == "" {
 		t.Errorf("unknown path: %d %q", status, refused.Error)

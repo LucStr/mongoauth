@@ -14,9 +14,8 @@ import (
 	"time"
 )
 
-// ReadDir returns every *.yaml file directly in dir, sorted by name, except kustomization.yaml so
-// the rules can live next to the kustomization that builds their ConfigMap. A directory that is
-// missing, unreadable or holds no rule file is an error: a lost mount must not read as "no access".
+// ReadDir returns every *.yaml file directly in dir, sorted, except kustomization.yaml. A directory
+// that is missing, unreadable or without rules is an error: a lost mount must not read as "no access".
 func ReadDir(dir string) ([]File, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

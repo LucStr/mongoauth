@@ -27,8 +27,11 @@ func serviceCmd(args []string) error {
 	fs := flag.NewFlagSet("service "+args[0], flag.ExitOnError)
 	path := fs.String("config", "", "connect.yaml the service uses")
 	_ = fs.Parse(args[1:])
-	cfg, err := filepath.Abs(configPath(*path))
+	cfg, err := configPath(*path)
 	if err != nil {
+		return err
+	}
+	if cfg, err = filepath.Abs(cfg); err != nil {
 		return err
 	}
 	exe, err := os.Executable()

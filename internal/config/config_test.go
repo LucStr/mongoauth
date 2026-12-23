@@ -64,6 +64,7 @@ func TestValidate(t *testing.T) {
 		{"no port", uri("mongodb://a,b:27017"), "list of host:port"},
 		{"SRV with a port", uri("mongodb+srv://cluster.abc.example.com:27017"), "without a port"},
 		{"SRV with two labels", uri("mongodb+srv://example.com"), "three labels"},
+		{"SRV with two labels and a root dot", uri("mongodb+srv://example.com."), "three labels"},
 		{"options", uri("mongodb://a:1/?tls=false"), "TLS is always on"},
 		{"another scheme", uri("https://a.b.example.com"), "must start with"},
 		{"a password", uri("mongodb://me:s3cret@a:1"), "must hold no user or password"},

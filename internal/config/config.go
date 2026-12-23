@@ -87,7 +87,7 @@ type Instance struct {
 	Name string `json:"name"`
 	// URI is mongodb+srv://<host> or mongodb://<host:port>,...; TLS is always on and it holds no login.
 	URI string `json:"uri"`
-	// CredentialsFile is the JSON document read by ReadCredentials.
+	// CredentialsFile is the JSON document read by ReadUpstream.
 	CredentialsFile string `json:"credentialsFile"`
 	// CAFile is a PEM file to trust instead of the system roots.
 	CAFile string `json:"caFile"`
@@ -243,6 +243,7 @@ func (in Instance) Seeds() (Seeds, error) {
 		return Seeds{}, errors.New("must hold only hosts; a database and options are not supported, and TLS is always on")
 	}
 	if scheme == "mongodb+srv" {
+		hosts = strings.TrimSuffix(hosts, ".")
 		if u, err := url.Parse("//" + hosts); err != nil || u.Port() != "" || strings.Contains(hosts, ",") || strings.Count(hosts, ".") < 2 {
 			return Seeds{}, errors.New("mongodb+srv:// needs one host name of at least three labels, without a port")
 		}

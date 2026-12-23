@@ -116,9 +116,8 @@ const refetchEvery = 10 * time.Second
 // retryAfter is how soon a failed key-set fetch may be tried again.
 const retryAfter = time.Second
 
-// keySet is the issuer's JWKS. A token whose key is not in it triggers at most one fetch per
-// every after a successful fetch, or retryAfter after a failed one; tokens in between fail
-// without one, so unauthenticated clients cannot drive fetches.
+// keySet is the issuer's JWKS. A token with an unknown key fetches it at most once per every, or
+// retryAfter after a failure, so unauthenticated clients cannot drive fetches.
 type keySet struct {
 	url   string
 	every time.Duration

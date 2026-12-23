@@ -196,9 +196,8 @@ func TestMetadataLimits(t *testing.T) {
 	}
 }
 
-// TestConnectionLimits: connections without a token are closed at the pre-auth limit and after the
-// handshake timeout, upgraded ones no longer count as pre-auth but do count in total, and HTTP/2 is
-// never negotiated.
+// TestConnectionLimits: unadmitted connections are closed at their limit and after the handshake
+// timeout, admitted ones count only in total, and HTTP/2 is never negotiated.
 func TestConnectionLimits(t *testing.T) {
 	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
 		c.Limits.MaxPreAuthConnections, c.Limits.MaxConnections = 3, 5

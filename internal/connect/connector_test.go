@@ -129,6 +129,40 @@ func TestServeEnds(t *testing.T) {
 	}
 }
 
+// TestTokenErrorCodes: only a login or a token file that a person must renew is a failed login; a
+// driver reads the rest as a host that is not reachable now.
+func TestTokenErrorCodes(t *testing.T) {
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusBadGateway) }))
+	defer issuer.Close()
+	browser := func(stored string) *browserSource { return newSource(t, issuer.URL, memStore{"k": stored}, nil) }
+	loggingIn := browser("")
+	loggingIn.mu.Lock()
+	loggingIn.loggingIn.Store(true)
+	for name, tt := range map[string]struct {
+		e    *Env
+		code int32
+	}{
+		"not logged in":    {&Env{Tokens: browser(""), Browser: true}, wire.AuthenticationFailed.Code},
+		"no token file":    {&Env{Tokens: &FileSource{Path: "/missing"}}, wire.AuthenticationFailed.Code},
+		"issuer down":      {&Env{Tokens: browser("stored"), Browser: true}, wire.HostUnreachable.Code},
+		"login is running": {&Env{Tokens: loggingIn, Browser: true}, wire.HostUnreachable.Code},
+	} {
+		client, server := net.Pipe()
+		go New(nil, slog.New(slog.DiscardHandler)).handle(context.Background(), server, tt.e, "read")
+		if _, err := client.Write(hello(t)); err != nil {
+			t.Fatal(err)
+		}
+		m, err := wire.ReadMessage(client, 1<<16)
+		client.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := m.Doc.Lookup("code").Int32(); code != tt.code {
+			t.Errorf("%s: code %d, want %d", name, code, tt.code)
+		}
+	}
+}
+
 // TestSilentServer: a serve that stalls before or after the upgrade is given up while clients still
 // wait, and its client reads why.
 func TestSilentServer(t *testing.T) {

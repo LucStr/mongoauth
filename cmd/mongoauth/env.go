@@ -32,7 +32,10 @@ func envCmd(args []string) error {
 	noLogin := fs.Bool("no-login", false, "env add: do not log in now")
 	force := fs.Bool("force", false, "env add: replace an environment whose issuer or token source changed")
 	pos := parseInterspersed(fs, args[1:])
-	cfgPath := configPath(*path)
+	cfgPath, err := configPath(*path)
+	if err != nil {
+		return err
+	}
 	f, err := connect.LoadFile(cfgPath)
 	if err != nil {
 		return err

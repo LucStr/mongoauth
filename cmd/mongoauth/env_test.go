@@ -38,7 +38,8 @@ func TestEnvCommands(t *testing.T) {
 	store := memStore{}
 	keychain = store
 	host := strings.TrimPrefix(serve.URL, "https://")
-	key := connect.KeychainKey("prod", connect.TokenConfig{Issuer: "https://auth.example.com/", ClientID: "cli"})
+	key := connect.KeychainKey("prod", connect.TokenConfig{Issuer: "https://auth.example.com/", ClientID: "cli", Resource: "https://mongodb.example.com",
+		AuthorizationDetails: []byte(`[{"actions":["read"],"identifier":"*","locations":["https://mongodb.example.com"],"type":"mongodb"}]`)})
 
 	steps := []struct {
 		args    []string

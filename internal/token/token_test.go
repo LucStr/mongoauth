@@ -23,9 +23,8 @@ import (
 	"github.com/LucStr/mongoauth/internal/config"
 )
 
-// TestUnknownKeyRefetch: tokens signed by keys the issuer does not publish fetch the key set at
-// most once per refetchEvery; a key the issuer adds is picked up at the next allowed fetch, and a
-// failed fetch is retried after retryAfter, not after a whole window.
+// TestUnknownKeyRefetch: unknown keys fetch the set at most once per refetchEvery, which also picks up
+// a new key; a failed fetch is retried after retryAfter.
 func TestUnknownKeyRefetch(t *testing.T) {
 	known, _ := rsa.GenerateKey(rand.Reader, 2048)
 	added, _ := rsa.GenerateKey(rand.Reader, 2048)

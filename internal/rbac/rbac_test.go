@@ -213,7 +213,7 @@ func TestReloadWaitsForFilesToSettle(t *testing.T) {
 func TestLastValidWins(t *testing.T) {
 	dir := t.TempDir()
 	// Replace the file atomically, as a ConfigMap update does: an in-place write can be read while
-	// empty, and an empty set is valid, so the watcher would load "no bindings" in between.
+	// empty, which would count as a rejected change.
 	write := func(content string) {
 		tmp := filepath.Join(dir, ".bindings.tmp")
 		if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {

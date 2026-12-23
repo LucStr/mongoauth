@@ -114,8 +114,8 @@ func TestCompareAccess(t *testing.T) {
 	}
 }
 
-// TestRejected: only an authentication or authorization error counts against a profile. Atlas needs no
-// code of its own: a dedicated 9.0 cluster answered a login as an unknown user with 18.
+// TestRejected: only an authentication or authorization error counts against a profile.
+// Atlas needs no code of its own: it answers a login as an unknown user with 18 too.
 func TestRejected(t *testing.T) {
 	for code, want := range map[int32]bool{13: true, 18: true, 334: true, 1: false, 50: false, 91: false, 189: false, 10107: false, 13436: false} {
 		if got := errors.Is(rejected(&wire.CommandError{Command: "saslStart", Code: code}), ErrRejected); got != want {
