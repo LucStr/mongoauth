@@ -62,7 +62,7 @@ func metadata(user string, hello bson.Raw) bson.D {
 			return ""
 		}
 		s, _ := v.StringValueOK()
-		return strings.ToValidUTF8(s, "")
+		return printable(strings.ToValidUTF8(s, ""))
 	}
 	or := func(s, def string) string {
 		if s == "" {

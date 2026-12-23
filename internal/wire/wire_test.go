@@ -155,7 +155,7 @@ func TestMetadata(t *testing.T) {
 		{"everything long", strings.Repeat("a", 200) + "@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: long}}},
 			{Key: "driver", Value: bson.D{{Key: "name", Value: long}, {Key: "version", Value: long}}}, {Key: "os", Value: bson.D{{Key: "type", Value: long}, {Key: "name", Value: long}}}},
 			strings.Repeat("a", 128), [][]string{{"driver", "name"}, {"driver", "version"}, {"os", "type"}}, [][]string{{"os", "name"}}},
-		{"control characters in the user", "ali\nce\x00@example.com", nil, "alice@example.com/", nil, nil},
+		{"control characters", "ali\nce\x00@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: "e\ntl\x00"}}}}, "alice@example.com/etl", nil, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

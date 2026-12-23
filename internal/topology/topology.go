@@ -54,6 +54,8 @@ const maxLag = time.Minute
 // Topology holds the current primary, the one pinned secondary and the connections to both.
 type Topology struct {
 	o Options
+	// failed are the last round's poll errors; only Run touches them.
+	failed map[string]error
 
 	mu       sync.Mutex
 	members  []string
@@ -102,25 +104,30 @@ func (t *Topology) round(ctx context.Context) {
 	members := t.members
 	t.mu.Unlock()
 	var mu sync.Mutex
-	seen := map[string]Observation{}
+	seen, failed := map[string]Observation{}, map[string]error{}
 	for _, addr := range members {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(ctx, t.o.Timeout)
 			defer cancel()
 			o, err := t.o.Poll(ctx, addr)
+			mu.Lock()
+			defer mu.Unlock()
 			if err != nil {
-				if ctx.Err() != context.Canceled {
-					t.o.Log.Debug("poll failed", "node", addr, "error", err)
-				}
+				failed[addr] = err
 				return
 			}
-			mu.Lock()
 			seen[addr] = o
-			mu.Unlock()
 		})
 	}
 	wg.Wait()
 	if ctx.Err() == nil {
+		// The cause of an unusable member is only here, so it is logged once when a member starts failing.
+		for addr, err := range failed {
+			if t.failed[addr] == nil {
+				t.o.Log.Warn("node does not answer", "node", addr, "error", err)
+			}
+		}
+		t.failed = failed
 		t.apply(members, seen)
 		t.mu.Lock()
 		members = t.members

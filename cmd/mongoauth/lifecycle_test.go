@@ -182,10 +182,18 @@ func TestTemporaryRefusals(t *testing.T) {
 		name   string
 		change func(*config.Config)
 		reason string
+		logged string // the cause, for the operator
 	}{
-		{"keys not loaded", func(c *config.Config) { c.OIDC.Issuer = "http://" + freeAddr(t) }, "signing keys are not available"},
-		{"rules not loaded", func(c *config.Config) { c.RBAC.Dir = "/nonexistent" }, "access rules are not loaded"},
-		{"profile not checked", func(c *config.Config) { c.Instances[0].URI = "mongodb://" + freeAddr(t) }, "profile read is not available"},
+		{"keys not loaded", func(c *config.Config) { c.OIDC.Issuer = "http://" + freeAddr(t) }, "signing keys are not available", "oidc issuer not ready"},
+		{"rules not loaded", func(c *config.Config) { c.RBAC.Dir = "/nonexistent" }, "access rules are not loaded", "/nonexistent"},
+		{"profile not checked", func(c *config.Config) { c.Instances[0].URI = "mongodb://" + freeAddr(t) }, "profile read is not available", "connection refused"},
+		{"member not trusted", func(c *config.Config) {
+			other, _, err := mongotest.WriteCert(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Instances[0].CAFile = other
+		}, "profile read is not available", "x509: certificate signed by unknown authority"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -200,6 +208,9 @@ func TestTemporaryRefusals(t *testing.T) {
 			}
 			if code := p.readyz(); code != http.StatusServiceUnavailable {
 				t.Errorf("readyz %d, want 503", code)
+			}
+			if !strings.Contains(p.log.String(), tt.logged) {
+				t.Errorf("the log does not say %q", tt.logged)
 			}
 		})
 	}

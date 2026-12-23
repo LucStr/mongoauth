@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -145,9 +146,10 @@ func TestJoin(t *testing.T) {
 
 // TestRun: a failing lookup keeps the last list, and a member that hangs delays a round by Timeout only.
 func TestRun(t *testing.T) {
+	var log bytes.Buffer
 	lookups := make(chan int, 100)
 	n := 0
-	top := New(Options{Interval: 5 * time.Millisecond, Timeout: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler),
+	top := New(Options{Interval: 5 * time.Millisecond, Timeout: 20 * time.Millisecond, Log: slog.New(slog.NewTextHandler(&log, nil)),
 		Retain: func([]string) {},
 		Resolve: func(context.Context) ([]string, error) {
 			n++
@@ -181,6 +183,9 @@ func TestRun(t *testing.T) {
 	reads, err := top.Select(Secondary)
 	cancel()
 	<-done
+	if n := strings.Count(log.String(), "node does not answer"); n != 1 || !strings.Contains(log.String(), "node="+b+" error=\"context deadline exceeded\"") {
+		t.Errorf("the cause of the hanging member is logged %d times, want once:\n%s", n, log.String())
+	}
 	if err != nil || reads != c || !slices.Equal(top.members, []string{a, b, c}) {
 		t.Errorf("reads on %q, err %v, members %v", reads, err, top.members)
 	}

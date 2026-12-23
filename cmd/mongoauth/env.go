@@ -98,9 +98,8 @@ func envAdd(f *connect.File, cfgPath, name, host string, o connect.AddOptions, l
 	if err := f.Save(cfgPath); err != nil {
 		return err
 	}
-	// The stored refresh token keeps its old grant, so a replaced environment must log in afresh.
 	var forgetErr error
-	if old != nil {
+	if old != nil && connect.KeychainKey(name, old.Token) != connect.KeychainKey(name, f.Environments[name].Token) {
 		forgetErr = forgetLogin(name, old.Token)
 	}
 	fmt.Printf("environment %s → %s, issuer %s, written to %s\n", name, server, d.Issuer, cfgPath)

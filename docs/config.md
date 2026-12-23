@@ -92,7 +92,7 @@ After the upgrade, and always through the connector, a refusal answers the clien
 
 ## Readiness and profile checks
 
-`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after 2 minutes when at least one profile's has. The process then stays ready. A profile that is still closed is refused with 503. Until it is ready, the answer names what is missing. `GET /healthz` answers while the process runs.
+`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after 2 minutes when at least one profile's has. The process then stays ready. A profile that is still closed is refused with 503. Until it is ready, the answer names what is missing; why a member does not answer (a certificate, a firewall) is in the log line `node does not answer`. `GET /healthz` answers while the process runs.
 
 A check logs in as the profile's user and compares `connectionStatus`: for `read` exactly the built-in `read` role on each served database and no other role; for `write:<db>` exactly `find`, `insert`, `update`, `remove`, `listCollections` and `listIndexes` on that database. It repeats every 10 minutes. After three rejections in a row an open profile closes and its connections are cut; the first pass opens it again. Only a refused login, a missing right or a mismatch counts; a member that cannot be reached or is changing role is retried.
 
@@ -117,7 +117,7 @@ On SIGTERM or SIGINT serve stops accepting, gives plain requests 5 s and cuts ev
 - `environments.<env>.server`: serve's `https://` URL; `serverCA`: a PEM file to trust instead of the system roots, also at the top level.
 - `environments.<env>.token`: `login: browser` with `issuer`, `clientId`, `resource`, `authorizationDetails` and optionally `scope`; or `file` with `field` (the JSON field; without it the file is the raw token) and `statusFile`, whose text explains a missing or expired token to the client.
 - `listeners: [{listen, env, profile}]`: numeric loopback addresses with a port other than 27017, each used once.
-- A stored login belongs to the environment's name, issuer, client, `resource`, `scope` and `authorizationDetails`. Changing one of them needs a new login, since a refresh token keeps its grant.
+- A stored login belongs to the environment's name, issuer, client, `resource`, `scope` and `authorizationDetails`. Changing one of them needs a new login, since a refresh token keeps its grant; run `mongoauth logout <env>` before you edit them, or the old login stays in the keychain.
 - `callbackPort` (default `8250`): loopback port of the browser login redirect; `0` picks a free one.
 
 The URI of a listener is `mongodb://<listen>/?directConnection=true&maxPoolSize=10&serverSelectionTimeoutMS=5000`; `mongoauth connect` logs it and `mongoauth ls` prints it.

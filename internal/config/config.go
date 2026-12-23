@@ -239,12 +239,12 @@ func (in Instance) Seeds() (Seeds, error) {
 	}
 	hosts, options, _ := strings.Cut(rest, "?")
 	hosts, path, _ := strings.Cut(hosts, "/")
-	if path != "" || options != "" && options != "tls=true" {
+	if path != "" || options != "" {
 		return Seeds{}, errors.New("must hold only hosts; a database and options are not supported, and TLS is always on")
 	}
 	if scheme == "mongodb+srv" {
 		hosts = strings.TrimSuffix(hosts, ".")
-		if u, err := url.Parse("//" + hosts); err != nil || u.Port() != "" || strings.Contains(hosts, ",") || strings.Count(hosts, ".") < 2 {
+		if u, err := url.Parse("//" + hosts); err != nil || u.Port() != "" || strings.Contains(hosts, ",") || strings.Count(hosts, ".") < 2 || strings.Contains("."+hosts+".", "..") {
 			return Seeds{}, errors.New("mongodb+srv:// needs one host name of at least three labels, without a port")
 		}
 		return Seeds{SRV: hosts}, nil
@@ -310,16 +310,25 @@ func ReadUpstream(path string) (*Upstream, error) {
 
 // TLSConfig is the client TLS config for a member; the caller sets ServerName to the member's host.
 func (in Instance) TLSConfig() (*tls.Config, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if in.CAFile != "" {
-		pem, err := os.ReadFile(in.CAFile)
-		if err != nil {
-			return nil, err
-		}
-		cfg.RootCAs = x509.NewCertPool()
-		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("%s holds no PEM certificate", in.CAFile)
-		}
+	roots, err := LoadCA(in.CAFile)
+	if err != nil {
+		return nil, err
 	}
-	return cfg, nil
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, nil
+}
+
+// LoadCA reads a PEM file to trust instead of the system roots; without a path those stay.
+func LoadCA(path string) (*x509.CertPool, error) {
+	if path == "" {
+		return nil, nil
+	}
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s holds no PEM certificate", path)
+	}
+	return pool, nil
 }

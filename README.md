@@ -44,7 +44,7 @@ The refresh token goes into the OS keychain. An agent uses a token file instead,
 
 ```
 docker run -v /etc/mongoauth:/etc/mongoauth -p 8443:8443 -p 127.0.0.1:8080:8080 \
-  ghcr.io/lucstr/mongoauth:<version> serve --config /etc/mongoauth/config.yaml
+  ghcr.io/lucstr/mongoauth:v0.1.0 serve --config /etc/mongoauth/config.yaml
 ```
 
 The health port has no authentication, and `/readyz` names members and failed checks: keep it private. The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.

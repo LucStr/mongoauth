@@ -16,13 +16,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/LucStr/mongoauth/internal/api"
+	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/wire"
 )
 
@@ -63,7 +63,7 @@ func BuildEnvs(f *File, names []string, o Options) ([]*Env, error) {
 	var envs []*Env
 	for _, name := range names {
 		ec := f.Environments[name]
-		roots, err := loadCA(cmp.Or(ec.ServerCA, f.ServerCA))
+		roots, err := config.LoadCA(cmp.Or(ec.ServerCA, f.ServerCA))
 		if err != nil {
 			return nil, fmt.Errorf("environment %s: %w", name, err)
 		}
@@ -84,21 +84,6 @@ func BuildEnvs(f *File, names []string, o Options) ([]*Env, error) {
 
 func serverTLS(roots *x509.CertPool) *tls.Config {
 	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
-}
-
-func loadCA(path string) (*x509.CertPool, error) {
-	if path == "" {
-		return nil, nil
-	}
-	pem, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("%s holds no PEM certificate", path)
-	}
-	return pool, nil
 }
 
 // Connector serves local clients for a set of environments.

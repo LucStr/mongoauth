@@ -39,11 +39,11 @@ func (r *Resolver) Resolve(ctx context.Context) ([]string, error) {
 		lookup = net.DefaultResolver.LookupSRV
 	}
 	// The final dot keeps a resolver's search domains out of the lookup.
-	_, records, err := lookup(ctx, "mongodb", "tcp", strings.TrimSuffix(r.Seeds.SRV, ".")+".")
+	_, records, err := lookup(ctx, "mongodb", "tcp", r.Seeds.SRV+".")
 	if err != nil {
 		return nil, err
 	}
-	_, parent, _ := strings.Cut(strings.ToLower(strings.TrimSuffix(r.Seeds.SRV, ".")), ".")
+	_, parent, _ := strings.Cut(strings.ToLower(r.Seeds.SRV), ".")
 	var out []string
 	for _, rec := range records {
 		host := strings.ToLower(strings.TrimSuffix(rec.Target, "."))

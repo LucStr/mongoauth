@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LucStr/mongoauth/internal/api"
+	"github.com/LucStr/mongoauth/internal/config"
 )
 
 // apiTimeout bounds one request of a command, which unlike a client's connection may wait.
@@ -20,7 +21,7 @@ const apiTimeout = 15 * time.Second
 
 // FetchDiscovery reads the discovery of the serve at server, trusting ca instead of the system roots when set.
 func FetchDiscovery(ctx context.Context, ca, server string) (*api.Discovery, error) {
-	roots, err := loadCA(ca)
+	roots, err := config.LoadCA(ca)
 	if err != nil {
 		return nil, err
 	}

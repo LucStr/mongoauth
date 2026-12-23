@@ -16,14 +16,15 @@ import (
 )
 
 // TestEnvCommands: env add writes a valid browser environment from discovery, a re-add forgets the
-// stored login of the old grant, and env remove drops the environment, its listener and its login.
+// stored login only when it asks for something else, and env remove drops the environment, its listener and its login.
 func TestEnvCommands(t *testing.T) {
+	audience := "https://mongodb.example.com"
 	serve := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != api.DiscoveryPath {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `{"url":"https://m","issuer":"https://auth.example.com/","audience":"https://mongodb.example.com","details_type":"mongodb","cli_client_id":"cli","databases":["orders"]}`)
+		fmt.Fprintf(w, `{"url":"https://m","issuer":"https://auth.example.com/","audience":%q,"details_type":"mongodb","cli_client_id":"cli","databases":["orders"]}`, audience)
 	}))
 	defer serve.Close()
 	dir := t.TempDir()
@@ -38,8 +39,11 @@ func TestEnvCommands(t *testing.T) {
 	store := memStore{}
 	keychain = store
 	host := strings.TrimPrefix(serve.URL, "https://")
-	key := connect.KeychainKey("prod", connect.TokenConfig{Issuer: "https://auth.example.com/", ClientID: "cli", Resource: "https://mongodb.example.com",
-		AuthorizationDetails: []byte(`[{"actions":["read"],"identifier":"*","locations":["https://mongodb.example.com"],"type":"mongodb"}]`)})
+	keyFor := func(audience string) string {
+		return connect.KeychainKey("prod", connect.TokenConfig{Issuer: "https://auth.example.com/", ClientID: "cli", Resource: audience,
+			AuthorizationDetails: []byte(`[{"actions":["read"],"identifier":"*","locations":["` + audience + `"],"type":"mongodb"}]`)})
+	}
+	key := keyFor(audience)
 
 	steps := []struct {
 		args    []string
@@ -49,14 +53,22 @@ func TestEnvCommands(t *testing.T) {
 		forgets bool
 	}{
 		{[]string{"add", "prod", host, "--ca", "ca.pem", "--no-login", "--config", cfg}, "", 1, "127.0.0.1:27117", false},
-		{[]string{"add", "prod", host, "--listen", "127.0.0.1:4000", "--ca", ca, "--no-login", "--config", cfg}, "", 1, "127.0.0.1:4000", true},
+		{[]string{"add", "prod", host, "--listen", "127.0.0.1:4000", "--ca", ca, "--no-login", "--config", cfg}, "", 1, "127.0.0.1:4000", false},
+		{[]string{"add", "prod", host, "--force", "--ca", ca, "--no-login", "--config", cfg}, "", 1, "127.0.0.1:4000", true},
 		{[]string{"add", "bad/name", host, "--ca", ca, "--no-login", "--config", cfg}, "must be non-empty without '/'", 1, "127.0.0.1:4000", false},
 		{[]string{"list", "--config", cfg}, "", 1, "127.0.0.1:4000", false},
 		{[]string{"remove", "test", "--config", cfg}, "environments: prod", 1, "127.0.0.1:4000", false},
 		{[]string{"remove", "prod", "--config", cfg}, "", 0, "", true},
 	}
-	for _, s := range steps {
+	for i, s := range steps {
 		store[key] = "refresh"
+		if i == 2 {
+			audience = "https://other.example.com" // a login asks for something else from now on
+		}
+		if i == 3 {
+			key = keyFor(audience)
+			store[key] = "refresh"
+		}
 		err := envCmd(s.args)
 		if (err == nil) != (s.err == "") || err != nil && !strings.Contains(err.Error(), s.err) {
 			t.Fatalf("%v: err %v, want %q", s.args, err, s.err)
