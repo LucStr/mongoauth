@@ -30,7 +30,7 @@ func jwtExpiring(exp time.Time) string {
 func TestFileSource(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath, statusPath := filepath.Join(dir, "token.json"), filepath.Join(dir, "status")
-	fresh, stale := jwtExpiring(time.Now().Add(time.Hour)), jwtExpiring(time.Now().Add(-time.Minute))
+	fresh, stale := jwtExpiring(time.Now().Add(time.Hour)), jwtExpiring(time.Date(2026, 3, 4, 14, 5, 59, 0, time.UTC))
 	src := &FileSource{Path: tokenPath, Field: "access_token", StatusFile: statusPath}
 	raw := &FileSource{Path: filepath.Join(dir, "raw.jwt")}
 	tests := []struct {
@@ -39,12 +39,14 @@ func TestFileSource(t *testing.T) {
 		token, status *string // nil leaves the file as is; "" deletes it
 		want, err     string
 	}{
-		{"missing, no status file", src, ptr(""), ptr(""), "", "token file " + tokenPath + " missing or expired"},
+		{"missing, no status file", src, ptr(""), ptr(""), "", "the token file " + tokenPath + " does not exist"},
 		{"missing, status explains", src, nil, ptr("connect your account in Settings\n"), "", "connect your account in Settings"},
-		{"expired", src, ptr(`{"access_token":"` + stale + `"}`), ptr(""), "", "token file " + tokenPath + " missing or expired"},
-		{"unparsable", src, ptr(`{"access_token":`), nil, "", "token file " + tokenPath + " missing or expired"},
+		{"expired", src, ptr(`{"access_token":"` + stale + `"}`), ptr(""), "", "the token in " + tokenPath + " expired at 14:05 UTC on 2026-03-04; it is not renewed here, so start again with a new one"},
+		{"expired, status explains", src, nil, ptr("reconnect in Settings"), "", "reconnect in Settings"},
+		{"not a token", src, ptr(`{"access_token":"s3cret"}`), ptr(""), "", "the token file " + tokenPath + " holds no token"},
+		{"unparsable", src, ptr(`{"access_token":`), nil, "", "the token file " + tokenPath + " has no access_token"},
 		{"fixed, read again", src, ptr(`{"access_token":"` + fresh + `"}`), nil, fresh, ""},
-		{"raw JWT file", raw, nil, nil, "", "token file " + raw.Path + " missing or expired"},
+		{"raw JWT file", raw, nil, nil, "", "the token file " + raw.Path + " does not exist"},
 	}
 	for _, tt := range tests {
 		for path, content := range map[string]*string{tokenPath: tt.token, statusPath: tt.status} {

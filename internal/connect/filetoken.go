@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -27,48 +28,50 @@ const freshFor = 10 * time.Second
 func (f *FileSource) Token(context.Context) (string, error) {
 	tok, err := f.read()
 	if err != nil {
-		return "", f.explain()
+		return "", f.explain(err)
 	}
 	exp, err := expiry(tok)
 	if err != nil {
-		return "", f.explain()
+		return "", f.explain(fmt.Errorf("the token file %s holds no token", f.Path))
 	}
 	now := time.Now
 	if f.now != nil {
 		now = f.now
 	}
 	if !exp.IsZero() && exp.Before(now().Add(freshFor)) {
-		return "", f.explain()
+		return "", f.explain(fmt.Errorf("the token in %s expired at %s; it is not renewed here, so start again with a new one", f.Path, exp.UTC().Format("15:04 UTC on 2006-01-02")))
 	}
 	return tok, nil
 }
 
+// read returns the file's token; its errors are for the client and never repeat the content.
 func (f *FileSource) read() (string, error) {
 	b, err := os.ReadFile(f.Path)
-	if err != nil {
-		return "", err
-	}
-	if f.Field == "" {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("the token file %s does not exist", f.Path)
+	case err != nil:
+		return "", fmt.Errorf("the token file %s cannot be read", f.Path)
+	case f.Field == "":
 		return strings.TrimSpace(string(b)), nil
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
-		return "", err
-	}
+	_ = json.Unmarshal(b, &doc)
 	tok, _ := doc[f.Field].(string)
 	if tok == "" {
-		return "", errors.New("no " + f.Field)
+		return "", fmt.Errorf("the token file %s has no %s", f.Path, f.Field)
 	}
 	return tok, nil
 }
 
-func (f *FileSource) explain() error {
+// explain prefers the status file: whoever writes the token knows best why there is none.
+func (f *FileSource) explain(reason error) error {
 	if f.StatusFile != "" {
 		if b, err := os.ReadFile(f.StatusFile); err == nil && strings.TrimSpace(string(b)) != "" {
 			return errors.New(strings.TrimSpace(string(b)))
 		}
 	}
-	return errors.New("token file " + f.Path + " missing or expired")
+	return reason
 }
 
 // expiry reads a JWT's exp without verifying it; serve verifies.
