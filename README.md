@@ -1,6 +1,8 @@
 # mongoauth
 
-mongoauth lets people and programs reach MongoDB with a short-lived OIDC access token instead of a database password. A client connects to a local port; the connector adds the token; serve verifies it, decides from Kubernetes-style role bindings what the holder may do, logs in to MongoDB as the fixed user for that kind of access and passes the traffic through. It works with any driver, on a managed service such as Atlas and on a self-hosted replica set.
+mongoauth lets people and programs reach MongoDB with a short-lived OIDC access token instead of a database password. A client connects to a local port; the connector adds the token; serve verifies it, decides from Kubernetes-style role bindings what the holder may do, logs in to MongoDB as the fixed user for that kind of access and passes the traffic through.
+
+It is tested with mongosh, PyMongo and the Node.js driver on self-hosted replica sets of MongoDB 8.0 and 9.0. It is built to work with Atlas too, which has no automated test.
 
 ```
 mongosh / driver ──▶ mongoauth connect ──TLS, token──▶ mongoauth serve ──TLS, SCRAM──▶ mongod
@@ -14,7 +16,7 @@ Siblings: [pgauth](https://github.com/LucStr/pgauth) for Postgres, [chauth](http
 
 - **Two kinds of access:** `read` on every served database, and `write:<db>` on one. Each is a *profile* with its own MongoDB user, so MongoDB enforces it, not the proxy.
 - **Attribution:** mongod's log, profiler and `$currentOp` show `<user>/<application>`, and serve logs the person with mongod's connection id.
-- **Reads stay off the primary:** they go to one pinned, healthy secondary; writes go to the primary, also after a failover.
+- **Reads stay off the primary:** they go to one pinned, healthy secondary; writes go to the primary, also after a failover. A read can still reach a member for some seconds after it was elected primary ([ADR 0009](docs/adr/0009-one-pinned-secondary.md)).
 - **Reasons, not timeouts:** a refusal reaches the client as a MongoDB error that says why.
 
 ## What it is not
@@ -29,14 +31,14 @@ Siblings: [pgauth](https://github.com/LucStr/pgauth) for Postgres, [chauth](http
 mongoauth env add prod mongoauth.example.com   # writes connect.yaml, logs in through the browser
 mongoauth connect                              # or: mongoauth service install
 mongoauth ls                                   # what you may open, with the local URIs
-mongosh 'mongodb://127.0.0.1:27117/?directConnection=true'
+mongosh 'mongodb://127.0.0.1:27117/?directConnection=true&maxPoolSize=10&serverSelectionTimeoutMS=5000'
 ```
 
 The refresh token goes into the OS keychain. An agent uses a token file instead, and can have a `write:<db>` listener next to the reading one: see [`examples/connect.yaml`](examples/connect.yaml). Anything running as you can use the local ports and so your access.
 
 ## Quickstart: on a server
 
-1. Create the MongoDB users with [`examples/mongodb-setup.js`](examples/mongodb-setup.js), with your own databases and long random passwords, and write the [credentials file](docs/config.md#credentials-file).
+1. Create one MongoDB user per profile, with your own databases and long random passwords, and write the [credentials file](docs/config.md#credentials-file). On a self-hosted replica set, adapt and run [`examples/mongodb-setup.js`](examples/mongodb-setup.js). Atlas has no `createUser` or `createRole` command: create the same users and custom roles through its Admin API, its Terraform provider or its UI.
 2. Write the serve config ([`examples/config.yaml`](examples/config.yaml)) and the rules ([`examples/rbac`](examples/rbac)), and check them: `mongoauth lint --config config.yaml rbac/`.
 3. Run it, as **one replica**:
 
@@ -45,7 +47,7 @@ docker run -v /etc/mongoauth:/etc/mongoauth -p 8443:8443 -p 8080:8080 \
   ghcr.io/lucstr/mongoauth:<version> serve --config /etc/mongoauth/config.yaml
 ```
 
-The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.
+The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.
 
 Binaries for macOS and Linux (amd64, arm64) are attached to each [release](https://github.com/LucStr/mongoauth/releases). On macOS download them with `curl`, or run `xattr -d com.apple.quarantine mongoauth`.
 
@@ -72,7 +74,7 @@ A token carries rows of the same shape in its `authorization_details` claim, and
 ## Security notes
 
 - MongoDB passwords exist only in serve's credentials file. Tokens, passwords, commands and the text of MongoDB's errors are never logged or traced.
-- The token is checked when a connection opens. A write connection ends with its token; a read lasts up to `maxConnectionAge` (12 h), so a revoked binding stops new connections at once and open reads later.
+- The token is checked when a connection opens. A write connection ends with its token; a read lasts up to `maxConnectionAge` (12 h), so a revoked binding stops new connections once serve has reloaded the rules (every 10 s, and never while the changed rules are rejected), and open reads later.
 - A token is a bearer token: whoever has it can use it until it expires.
 - `write:<db>` includes creating a collection by inserting into it and replacing one with `$out`. Drops, renames and index changes are refused.
 - Upstream TLS is always on and verified. SCRAM-SHA-256 verifies that the server knows the password too.

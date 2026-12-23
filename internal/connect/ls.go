@@ -97,7 +97,7 @@ func (e *Env) getJSON(ctx context.Context, url, bearer string, v any) error {
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.TLS, DisableKeepAlives: true}}
+	client := &http.Client{CheckRedirect: noRedirect, Transport: &http.Transport{TLSClientConfig: e.TLS, DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

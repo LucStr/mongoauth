@@ -35,8 +35,10 @@ type Observation struct {
 }
 
 type Options struct {
-	Resolve  func(ctx context.Context) ([]string, error)
-	Poll     func(ctx context.Context, addr string) (Observation, error)
+	Resolve func(ctx context.Context) ([]string, error)
+	Poll    func(ctx context.Context, addr string) (Observation, error)
+	// Retain is called after a round's polls with the members to poll next.
+	Retain   func(members []string)
 	Interval time.Duration
 	// Timeout bounds each poll, and each lookup of the member list.
 	Timeout time.Duration
@@ -44,7 +46,7 @@ type Options struct {
 	Log     *slog.Logger
 }
 
-// maxBad consecutive bad polls move the read pin.
+// maxBad consecutive bad polls move the read pin, and stop offering a primary that does not answer.
 const maxBad = 3
 
 // Topology holds the current primary, the one pinned secondary and the connections to both.
@@ -59,7 +61,9 @@ type Topology struct {
 	// election is the highest election id seen. A primary with a lower one was replaced, even when its
 	// successor is not answering now.
 	election string
-	links    map[*link]bool
+	// silent counts the rounds in a row in which the primary did not answer.
+	silent int
+	links  map[*link]bool
 }
 
 type link struct {
@@ -115,6 +119,10 @@ func (t *Topology) round(ctx context.Context) {
 	wg.Wait()
 	if ctx.Err() == nil {
 		t.apply(members, seen)
+		t.mu.Lock()
+		members = t.members
+		t.mu.Unlock()
+		t.o.Retain(members)
 	}
 }
 
@@ -209,6 +217,11 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 		cuts = append(cuts, t.move(Primary, primary, "another node became primary")...)
 	}
 
+	t.silent++
+	if _, ok := seen[primary]; ok {
+		t.silent = 0
+	}
+
 	pin := t.selected[Secondary]
 	o, answered := seen[pin]
 	reason := ""
@@ -259,13 +272,19 @@ var (
 func (t *Topology) Select(role Role) (string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if addr := t.selected[role]; addr != "" {
-		return addr, nil
-	}
-	if role == Primary {
+	return t.offered(role)
+}
+
+// offered needs t.mu held. A silent primary keeps its open connections but gets no new ones.
+func (t *Topology) offered(role Role) (string, error) {
+	addr := t.selected[role]
+	switch {
+	case role == Primary && (addr == "" || t.silent >= maxBad):
 		return "", ErrNoPrimary
+	case addr == "":
+		return "", ErrNoSecondary
 	}
-	return "", ErrNoSecondary
+	return addr, nil
 }
 
 // Join adds a connection to addr to the active set if addr still serves role. cut is called at most
@@ -273,7 +292,9 @@ func (t *Topology) Select(role Role) (string, error) {
 func (t *Topology) Join(role Role, addr string, cut func(reason string)) (leave func(), err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.selected[role] != addr {
+	if now, err := t.offered(role); err != nil {
+		return nil, err
+	} else if now != addr {
 		return nil, ErrMoved
 	}
 	l := &link{role: role, cut: cut}

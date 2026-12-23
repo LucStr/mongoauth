@@ -25,8 +25,6 @@ Every key with its default: [`examples/config.yaml`](../examples/config.yaml).
 | `limits.maxPreAuthConnections` / `maxPreAuthConnectionsPerIP` | `512` / `0` (off) | connections that are not admitted yet; keep the second off behind a load balancer that rewrites source addresses |
 | `limits.handshakeTimeout` / `preAuthMaxBytes` | `10s` / `65536` | TLS plus request, the answer, and again the client's first message |
 | `limits.upstreamTimeout` | `15s` | dialing a member and logging in |
-| `limits.pollInterval` / `pollTimeout` / `maxLag` | `5s` / `2s` / `1m` | [node choice](adr/0009-one-pinned-secondary.md) |
-| `limits.checkInterval` / `checkRetry` / `profileGrace` | `10m` / `1s` / `2m` | [profile checks](#readiness-and-profile-checks) |
 | `instances` | required, exactly one | |
 | `instances[].name` | required | a label |
 | `instances[].uri` | required | `mongodb+srv://<host>` or `mongodb://<host:port>,…` naming every member; no login, database or options. TLS is always on and verified |
@@ -95,9 +93,9 @@ After the upgrade, and always through the connector, a refusal answers the clien
 
 ## Readiness and profile checks
 
-`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after `profileGrace` when at least one profile's has. The process then stays ready. While it is not, the answer names what is missing. `GET /healthz` answers while the process runs.
+`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after 2 minutes when at least one profile's has. The process then stays ready. A profile that is still closed is refused with 503. While it is not, the answer names what is missing. `GET /healthz` answers while the process runs.
 
-A check logs in as the profile's user and compares `connectionStatus`: for `read` exactly the built-in `read` role on each served database and no other role; for `write:<db>` exactly `find`, `insert`, `update`, `remove`, `listCollections` and `listIndexes` on that database. It repeats every `checkInterval`. After three rejections in a row an open profile closes and its connections are cut; the first pass opens it again. A member that cannot be reached or is changing role is retried and not counted.
+A check logs in as the profile's user and compares `connectionStatus`: for `read` exactly the built-in `read` role on each served database and no other role; for `write:<db>` exactly `find`, `insert`, `update`, `remove`, `listCollections` and `listIndexes` on that database. It repeats every 10 minutes. After three rejections in a row an open profile closes and its connections are cut; the first pass opens it again. Only a refused login, a missing right or a mismatch counts; a member that cannot be reached or is changing role is retried.
 
 ## Telemetry
 

@@ -138,6 +138,10 @@ func (p *parser) fields(n *yaml.Node, path string, allowed ...string) map[string
 	out := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
+		if !plain(k) {
+			p.errorf(k, "%s has a key that is not a plain string", path)
+			continue
+		}
 		if !slices.Contains(allowed, k.Value) {
 			p.errorf(k, "unknown field %s.%s", path, k.Value)
 			continue
@@ -150,6 +154,10 @@ func (p *parser) fields(n *yaml.Node, path string, allowed ...string) map[string
 	}
 	return out
 }
+
+// plain reports a string written in place: an alias node's Value is the name of its anchor, not
+// what it stands for.
+func plain(n *yaml.Node) bool { return n.Kind == yaml.ScalarNode && n.Tag == "!!str" }
 
 func (p *parser) str(m map[string]*yaml.Node, key, path string, parent *yaml.Node) string {
 	v, ok := m[key]
@@ -252,6 +260,10 @@ func (p *parser) rows(n *yaml.Node) []rar.Row {
 		}
 		var names []string
 		for _, v := range a.Content {
+			if !plain(v) {
+				p.errorf(v, "spec.rows[].actions must be plain strings")
+				continue
+			}
 			names = append(names, v.Value)
 		}
 		row, err := rar.ClickHouse.NewRow(id, names)

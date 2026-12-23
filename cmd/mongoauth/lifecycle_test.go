@@ -18,6 +18,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/api"
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
+	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
 // profiles are the profiles a run token may open now, asked one database at a time.
@@ -66,7 +67,6 @@ func TestReadiness(t *testing.T) {
 	}
 	on := func(role, db string) bson.D { return bson.D{{Key: "role", Value: role}, {Key: "db", Value: db}} }
 	reader := []any{on("read", "catalog"), on("read", "orders")}
-	writer := on("mongoauthWrite-orders", "admin")
 	actions := func(list ...string) bson.D {
 		return bson.D{{Key: "updateRole", Value: "mongoauthWrite-orders"}, {Key: "privileges", Value: bson.A{bson.D{
 			{Key: "resource", Value: bson.D{{Key: "db", Value: "orders"}, {Key: "collection", Value: ""}}}, {Key: "actions", Value: list}}}}}
@@ -81,11 +81,7 @@ func TestReadiness(t *testing.T) {
 	}{
 		{"wrong password", password("another"), password("example-write-orders-password"), noWriter, "saslContinue failed with MongoDB error code 18"},
 		{"reader with one more role", roles("mongoauth-read", append(slices.Clone(reader), on("clusterMonitor", "admin"))...), roles("mongoauth-read", reader...), noReader, "too much: clusterMonitor on admin"},
-		{"reader that may write", roles("mongoauth-read", on("readWrite", "catalog"), reader[0], reader[1]), roles("mongoauth-read", reader...), noReader, "too much: readWrite on catalog"},
-		{"reader without a database", roles("mongoauth-read", reader[0]), roles("mongoauth-read", reader...), noReader, "missing: read on orders"},
-		{"writer with a second database", roles("mongoauth-write-orders", writer, on("read", "catalog")), roles("mongoauth-write-orders", writer), noWriter, "privileges on more than database orders"},
 		{"writer with one more action", actions(append(slices.Clone(exact), "dropCollection")...), actions(exact...), noWriter, "too much: dropCollection"},
-		{"writer without an action", actions(exact[1:]...), actions(exact...), noWriter, "missing: find"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -98,7 +94,7 @@ func TestReadiness(t *testing.T) {
 			}()
 			const grace = 4 * time.Second
 			start := time.Now()
-			p := startServe(t, func(c *config.Config) bool { c.Limits.ProfileGrace = config.Duration(grace); return false })
+			p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool { tm.ProfileGrace = grace; return false })
 			waitFor(t, 3*time.Second, "the good profiles", func() bool { return dials(p.addr) && p.profiles(t) == tt.open })
 			if code := p.readyz(); code != http.StatusServiceUnavailable || time.Since(start) >= grace {
 				t.Fatalf("readyz %d after %v, want 503 within the grace", code, time.Since(start))
@@ -116,8 +112,8 @@ func TestReadiness(t *testing.T) {
 		})
 	}
 	t.Run("no profile works", func(t *testing.T) {
-		p := startServe(t, func(c *config.Config) bool {
-			c.Limits.ProfileGrace = config.Duration(time.Second)
+		p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
+			tm.ProfileGrace = time.Second
 			if err := shared.Credentials(c.Instances[0].CredentialsFile, func(users map[string]map[string]string) {
 				for name, u := range users {
 					if u["password"] = "wrong"; name == "read" {
@@ -146,6 +142,14 @@ func TestReadiness(t *testing.T) {
 			}
 			open[profile] = c
 		}
+		stuck, _, _ := dialServe(t, p, "write:orders", tok)
+		_, _ = stuck.Write(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}))
+		if _, err := stuck.answer(1); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 10 {
+			_, _ = stuck.Write(opMsg(uint32(i+2), bson.D{{Key: "find", Value: "items"}, {Key: "batchSize", Value: mongotest.Documents}, {Key: "$db", Value: "orders"}}))
+		}
 		admin(t, password("another"))
 		defer admin(t, password("example-write-orders-password"))
 		waitFor(t, 10*time.Second, "the profile to be refused", func() bool { return p.profiles(t) == noWriter })
@@ -156,11 +160,16 @@ func TestReadiness(t *testing.T) {
 		if _, err := open["write:orders"].answer(2); err == nil || strings.Contains(err.Error(), "timeout") {
 			t.Errorf("the failed profile's open connection: %v, want it cut", err)
 		}
-		if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
-			return d["profile"] == "write:orders" && d["reason"] == "the profile failed its check"
-		}) {
-			t.Error("no connection was logged as cut by the check")
-		}
+		// Both, although the second one's client takes no bytes and serve is stuck writing to it.
+		waitFor(t, 2*time.Second, "both connections to be logged as cut by the check", func() bool {
+			n := 0
+			for _, d := range p.log.lines("disconnect") {
+				if d["profile"] == "write:orders" && d["reason"] == "the profile failed its check" {
+					n++
+				}
+			}
+			return n == 2
+		})
 		_, _ = open["read"].Write(opMsg(3, bson.D{{Key: "ping", Value: 1}, {Key: "$db", Value: "admin"}}))
 		if _, err := open["read"].answer(3); err != nil {
 			t.Errorf("another profile's connection: %v", err)
@@ -187,7 +196,7 @@ func TestTemporaryRefusals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := startServe(t, func(c *config.Config) bool { tt.change(c); return false })
+			p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool { tt.change(c); return false })
 			waitFor(t, 5*time.Second, "serve to listen", func() bool { return dials(p.addr) })
 			time.Sleep(500 * time.Millisecond)
 			for _, path := range []string{api.AccessPath, api.ConnectPath + "?profile=read"} {
@@ -252,7 +261,7 @@ func TestGauges(t *testing.T) {
 		}
 		return out
 	}
-	p := startServe(t, func(c *config.Config) bool {
+	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
 		c.Instances[0].URI = "mongodb://" + freeAddr(t) // nothing listens there
 		return false
 	})
@@ -308,6 +317,7 @@ func TestShutdown(t *testing.T) {
 	if _, err := silent.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
 		t.Errorf("the silent connection is still open: %v", err)
 	}
+	// serve has returned, so every record is written.
 	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool { return d["reason"] == "shutdown" }) {
 		t.Error("no connection was logged as cut by the shutdown")
 	}

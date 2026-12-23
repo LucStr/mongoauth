@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/rbac"
 	"github.com/LucStr/mongoauth/internal/topology"
+	"github.com/LucStr/mongoauth/internal/wire"
 )
 
 func TestResolve(t *testing.T) {
@@ -100,6 +102,8 @@ func TestCompareAccess(t *testing.T) {
 		{"every database", write, nil, bson.A{on("", "", WriteActions...)}, "more than database orders"},
 		{"the cluster", write, nil, bson.A{on("orders", "", WriteActions...), bson.D{{Key: "resource", Value: bson.D{{Key: "cluster", Value: true}}}, {Key: "actions", Value: bson.A{"inprog"}}}}, "more than database orders"},
 		{"reader", rbac.Read, bson.A{role("read", "orders"), role("read", "catalog")}, nil, ""},
+		{"reader that may write", rbac.Read, bson.A{role("read", "orders"), role("read", "catalog"), role("readWrite", "catalog")}, nil, "too much: readWrite on catalog"},
+		{"reader without a database", rbac.Read, bson.A{role("read", "catalog")}, nil, "missing: read on orders"},
 		{"reader of a database more", rbac.Read, bson.A{role("read", "orders"), role("read", "catalog"), role("read", "hidden")}, nil, "too much: read on hidden"},
 	}
 	for _, tt := range tests {
@@ -107,5 +111,17 @@ func TestCompareAccess(t *testing.T) {
 		if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) {
 			t.Errorf("%s: %v, want %q", tt.name, err, tt.err)
 		}
+	}
+}
+
+// TestRejected: only an authentication or authorization error counts against a profile.
+func TestRejected(t *testing.T) {
+	for code, want := range map[int32]bool{13: true, 18: true, 334: true, 8000: true, 1: false, 50: false, 91: false, 189: false, 10107: false, 13436: false} {
+		if got := errors.Is(rejected(&wire.CommandError{Command: "saslStart", Code: code}), ErrRejected); got != want {
+			t.Errorf("code %d counts: %v", code, got)
+		}
+	}
+	if errors.Is(rejected(io.ErrUnexpectedEOF), ErrRejected) {
+		t.Error("a lost connection counts")
 	}
 }

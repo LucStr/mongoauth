@@ -18,6 +18,7 @@ import (
 
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
+	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
 // readSlowly runs 24 cursors over one pool, pausing between batches so that their getMores land on
@@ -120,11 +121,11 @@ func TestElectedPin(t *testing.T) {
 	if failed, err := readSlowly(ctx, reader); failed > 0 {
 		t.Errorf("%d cursors failed after the election: %v", failed, err)
 	}
-	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
-		return d["profile"] == "read" && d["node"] == pinned && d["reason"] == "node is no longer secondary"
-	}) {
-		t.Error("no read connection was cut because the pinned node was elected")
-	}
+	waitFor(t, 2*time.Second, "a read connection to be logged as cut because the pinned node was elected", func() bool {
+		return slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
+			return d["profile"] == "read" && d["node"] == pinned && d["reason"] == "node is no longer secondary"
+		})
+	})
 	if lines := p.log.lines("profile refused"); len(lines) > 0 {
 		t.Errorf("a role change counted as a failed check: %v", lines)
 	}
@@ -177,8 +178,7 @@ func TestFrozenSecondary(t *testing.T) {
 	}
 }
 
-// TestExpiry: a write connection ends with its token while a read the same token opened goes on;
-// maxConnectionAge is what ends a read.
+// TestExpiry: a write connection ends with its token while a read the same token opened goes on.
 func TestExpiry(t *testing.T) {
 	ctx := testContext(t)
 	p := startServe(t, nil)
@@ -216,6 +216,26 @@ func TestExpiry(t *testing.T) {
 	if !slices.Contains(reasons, "token expired") {
 		t.Errorf("write connections ended with %v, want token expired", reasons)
 	}
+}
+
+// TestMaxConnectionAge: a read ends at the age limit, however long its token is valid.
+func TestMaxConnectionAge(t *testing.T) {
+	p := startServe(t, func(c *config.Config, _ *proxy.Timing) bool {
+		c.Limits.MaxConnectionAge = config.Duration(time.Second)
+		return true
+	})
+	c, _, _ := dialServe(t, p, "read", shared.Issuer.Token(mongotest.Claims{}))
+	start := time.Now()
+	_, _ = c.Write(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}))
+	if _, err := c.answer(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.answer(2); err == nil || time.Since(start) > 3*time.Second {
+		t.Errorf("cut after %v: %v", time.Since(start), err)
+	}
+	waitFor(t, 2*time.Second, "the reason in the log", func() bool {
+		return slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool { return d["reason"] == "maxConnectionAge" })
+	})
 }
 
 // slowMember forwards to a member; while delay is set, each chunk of the member's answers waits.
@@ -262,13 +282,13 @@ func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
 func TestExpiryDuringLogin(t *testing.T) {
 	ctx := testContext(t)
 	var delay atomic.Int64
-	p := startServe(t, func(c *config.Config) bool {
+	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
 		var members []string
 		for _, m := range shared.Members {
 			members = append(members, slowMember(t, m, &delay))
 		}
 		c.Instances[0].URI = "mongodb://" + strings.Join(members, ",")
-		c.Limits.PollTimeout = config.Duration(10 * time.Second)
+		tm.PollTimeout = 10 * time.Second
 		return true
 	})
 	attempt := func(marker string, expires time.Duration) (bson.Raw, error) {

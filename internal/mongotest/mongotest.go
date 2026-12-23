@@ -58,7 +58,6 @@ func Image() string {
 
 // Env is one started replica set. Its members listen on localhost, on the host's network.
 type Env struct {
-	Dir               string
 	Members           []string
 	CertFile, KeyFile string
 	Roots             *x509.CertPool
@@ -88,7 +87,7 @@ func FreePort() (int, error) {
 func Start(dir string) (*Env, func(), error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	e := &Env{Dir: dir, Issuer: NewIssuer()}
+	e := &Env{Issuer: NewIssuer()}
 	stop := func() {
 		if e.Root != nil {
 			_ = e.Root.Disconnect(context.Background())
@@ -239,13 +238,6 @@ func (e *Env) Admin(ctx context.Context, cmd bson.D) error {
 // Direct is a root client of one member.
 func (e *Env) Direct(member string) (*mongo.Client, error) {
 	return mongo.Connect(options.Client().ApplyURI(e.uri("root:"+rootPassword+"@", member, "directConnection=true&readPreference=primaryPreferred")))
-}
-
-// Primary is the member that takes writes now.
-func (e *Env) Primary(ctx context.Context) (string, error) {
-	var hello struct{ Me string }
-	err := e.Root.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello)
-	return hello.Me, err
 }
 
 // Mongosh runs script with the image's mongosh, inside a member's container on the host's network.

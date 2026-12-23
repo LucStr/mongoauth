@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -151,13 +152,17 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *
 		fail(refuse(http.StatusServiceUnavailable, "%v", shown), err.Error())
 		return
 	}
-	// The profile and the topology may both cut; the first reason counts and neither may block.
+	_ = up.SetDeadline(end.at)
+	// The profile and the topology may both cut; the first reason counts. Closing the raw sockets ends
+	// all I/O at once, never blocks on a peer, and no later deadline can undo it.
 	cuts := make(chan string, 1)
 	cut := func(reason string) {
 		select {
 		case cuts <- reason:
 		default:
 		}
+		conn.(*tls.Conn).NetConn().Close()
+		up.Conn.(*tls.Conn).NetConn().Close()
 	}
 	leaveProfile, err := p.join(cut)
 	if err != nil {
@@ -178,12 +183,16 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *
 	}
 	_ = conn.SetDeadline(within(time.Duration(s.cfg.Limits.HandshakeTimeout)))
 	if _, err := conn.Write(reply); err != nil {
-		finish("error", "client closed during the login")
+		reason := "client closed during the login"
+		select {
+		case reason = <-cuts:
+		default:
+		}
+		finish("error", reason)
 		return
 	}
 	// The sockets themselves end at the cutoff, so no byte is copied after it however late a timer runs.
 	_ = conn.SetDeadline(end.at)
-	_ = up.SetDeadline(end.at)
 	finish("allow", "")
 	in, out, reason := s.splice(conn, br, up, end, cuts)
 	s.log.InfoContext(ctx, "disconnect", "sub", g.Subject, "user", g.Username, "profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
@@ -229,9 +238,13 @@ func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end exp
 	select {
 	case reason = <-done:
 		pending--
-		// The sockets' own deadline ends a copy at the same moment as the timer.
-		if !time.Now().Before(end.at) {
-			reason = end.reason
+		// A cut and the sockets' own deadline end the copies too.
+		select {
+		case reason = <-cuts:
+		default:
+			if !time.Now().Before(end.at) {
+				reason = end.reason
+			}
 		}
 	case <-timer.C:
 		reason = end.reason

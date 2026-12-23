@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -318,6 +319,7 @@ func TestAddEnv(t *testing.T) {
 // next token comes from what they left in the keychain, and from memory only when saving failed.
 func TestStoreDecides(t *testing.T) {
 	n := 0
+	var during func() // runs while the issuer answers a refresh
 	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/token" {
 			fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
@@ -329,6 +331,9 @@ func TestStoreDecides(t *testing.T) {
 		if !ok {
 			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 			return
+		}
+		if during != nil {
+			during()
 		}
 		n++
 		fmt.Fprintf(w, `{"access_token":"access of %s %d","refresh_token":"%s-%d","expires_in":3600}`, who, n, who, n)
@@ -366,18 +371,130 @@ func TestStoreDecides(t *testing.T) {
 		t.Errorf("after logout: %q", got)
 	}
 
-	readOnly := &refusingStore{memStore{"k": "alice-0"}}
-	connect = process(readOnly)
+	// Nothing can be saved: the only newer token is in memory, until the store changes after all.
+	store = memStore{"k": "alice-0"}
+	connect = process(&refusingStore{store})
 	get(connect)
 	connect.access = ""
-	if got := get(connect); !strings.HasPrefix(got, "access of alice") || !strings.HasPrefix(connect.unsaved, "alice-") || connect.unsaved == "alice-0" {
+	if got := get(connect); !strings.HasPrefix(got, "access of alice") || !strings.HasPrefix(connect.unsaved, "alice-") || store["k"] != "alice-0" {
 		t.Errorf("a store that saves nothing: %q, in memory %q", got, connect.unsaved)
+	}
+	store["k"] = "bob-0"
+	if got := get(connect); !strings.HasPrefix(got, "access of bob") {
+		t.Errorf("a login as bob after a failed save: %q", got)
+	}
+	delete(store, "k")
+	if got := get(connect); got != "not logged in to prod; run mongoauth login prod" {
+		t.Errorf("a logout after a failed save: %q", got)
+	}
+
+	// Another process logs in as bob, or logs out, while this one's refresh is on its way.
+	for _, tt := range []struct{ left, want, stored string }{{"bob-0", "access of bob", "bob-"}, {"", "not logged in", ""}} {
+		store = memStore{"k": "alice-0"}
+		connect = process(store)
+		during = func() {
+			during = nil
+			if store["k"] = tt.left; tt.left == "" {
+				delete(store, "k")
+			}
+		}
+		if got := get(connect); !strings.HasPrefix(got, tt.want) || !strings.HasPrefix(store["k"], tt.stored) || tt.stored == "" && store["k"] != "" {
+			t.Errorf("a change to %q during a refresh: %q, stored %q", tt.left, got, store["k"])
+		}
 	}
 }
 
 type refusingStore struct{ memStore }
 
 func (*refusingStore) Set(string, string) error { return errors.New("keychain locked") }
+
+// TestRefreshFailures: only the issuer's word that a refresh token is no longer valid asks for a new
+// login; anything else passes by itself, opens no browser and leaves the stored token alone.
+func TestRefreshFailures(t *testing.T) {
+	var answer http.HandlerFunc
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			answer(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
+	}))
+	defer issuer.Close()
+	fail := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { http.Error(w, body, status) }
+	}
+	tests := []struct {
+		name   string
+		answer http.HandlerFunc
+		opens  bool
+	}{
+		{"invalid_grant", fail(400, `{"error":"invalid_grant"}`), true},
+		{"another OAuth error", fail(400, `{"error":"temporarily_unavailable"}`), false},
+		{"5xx", fail(503, "upstream down"), false},
+		{"connection lost", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, false},
+		{"redirect", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+		}, false},
+	}
+	for _, tt := range tests {
+		answer = tt.answer
+		opened := 0
+		store := memStore{"k": "stored"}
+		c := newSource(t, issuer.URL, store, func(string) error { opened++; return nil })
+		if _, err := c.TokenWithoutLogin(context.Background()); errors.Is(err, ErrLoginRequired) != tt.opens || !tt.opens && !strings.Contains(err.Error(), "the login to prod cannot be refreshed right now") {
+			t.Errorf("%s, for a client: %v", tt.name, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_, err := c.Token(ctx)
+		cancel()
+		if err == nil || (opened == 1) != tt.opens || store["k"] != "stored" {
+			t.Errorf("%s, for a person: %v, browser opened %d times, stored %q", tt.name, err, opened, store["k"])
+		}
+	}
+}
+
+// TestLogin: a login ignores the stored token, even one that works, and an answer to another login
+// is refused while this one waits on.
+func TestLogin(t *testing.T) {
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = r.ParseForm()
+			fmt.Fprintf(w, `{"access_token":"by %s","refresh_token":"new","expires_in":3600}`, r.PostForm.Get("grant_type"))
+			return
+		}
+		fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
+	}))
+	defer issuer.Close()
+	store := memStore{"k": "works"}
+	foreign := make(chan int, 1)
+	c := newSource(t, issuer.URL, store, func(authURL string) error {
+		u, _ := url.Parse(authURL)
+		back := u.Query().Get("redirect_uri") + "?code=c&state="
+		go func() {
+			for _, state := range []string{"foreign", u.Query().Get("state")} {
+				resp, err := http.Get(back + url.QueryEscape(state))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+				if state == "foreign" {
+					foreign <- resp.StatusCode
+				}
+			}
+		}()
+		return nil
+	})
+	if err := c.Login(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if status := <-foreign; status != http.StatusBadRequest {
+		t.Errorf("a callback with a foreign state got %d", status)
+	}
+	if c.access != "by authorization_code" || store["k"] != "new" {
+		t.Errorf("access %q, stored %q", c.access, store["k"])
+	}
+}
 
 // TestDiscover: the login code and the refresh token go only to https addresses of the issuer asked for.
 func TestDiscover(t *testing.T) {

@@ -32,9 +32,8 @@ func TestDefaults(t *testing.T) {
 	}
 	l := c.Limits
 	if c.Listen.HTTP != ":8443" || *c.Listen.Health != ":8080" || c.OIDC.DetailsType != "mongodb" || c.OIDC.UsernameClaim != "email" ||
-		l.MaxConnectionsPerUser != 200 || time.Duration(l.MaxConnectionAge) != 12*time.Hour || time.Duration(l.PollInterval) != 5*time.Second ||
-		time.Duration(l.PollTimeout) != 2*time.Second || time.Duration(l.MaxLag) != time.Minute || time.Duration(l.CheckInterval) != 10*time.Minute ||
-		time.Duration(l.ProfileGrace) != 2*time.Minute || time.Duration(c.RBAC.ReloadInterval) != 10*time.Second {
+		l.MaxConnectionsPerUser != 200 || time.Duration(l.MaxConnectionAge) != 12*time.Hour ||
+		time.Duration(c.RBAC.ReloadInterval) != 10*time.Second {
 		t.Errorf("defaults %+v", c)
 	}
 	if _, err := Load("../../examples/config.yaml"); err != nil {
@@ -58,7 +57,8 @@ func TestValidate(t *testing.T) {
 		{"a key of chauth's that has no meaning here", strings.Replace(minimal, "allowedClients:", "requireDetailsClients: [a], allowedClients:", 1), "unknown field"},
 		{"cli client that is not allowed", minimal + "cliClientId: other\n", "must be listed in oidc.allowedClients"},
 		{"two instances", strings.Replace(minimal, "instances: [", "instances: [{name: b}, ", 1), "exactly one entry"},
-		{"negative duration", minimal + "limits: {maxLag: -1s}\n", "limits.maxLag must be positive"},
+		{"a health address without a port", minimal + "listen: {health: localhost}\n", "listen.health"},
+		{"negative duration", minimal + "limits: {upstreamTimeout: -1s}\n", "limits.upstreamTimeout must be positive"},
 		{"host list", uri("mongodb://a:27017,b:27017"), ""},
 		{"host list with TLS spelled out", uri("mongodb://a:27017/?tls=true"), ""},
 		{"no port", uri("mongodb://a,b:27017"), "list of host:port"},

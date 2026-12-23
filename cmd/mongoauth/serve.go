@@ -41,11 +41,11 @@ func serve(args []string) error {
 		return err
 	}
 	defer shutdownTelemetry()
-	return runServe(ctx, cfg, telemetry.Logger(os.Stdout, logs))
+	return runServe(ctx, cfg, proxy.DefaultTiming, telemetry.Logger(os.Stdout, logs))
 }
 
 // runServe serves until ctx ends, then stops accepting and cuts every connection.
-func runServe(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+func runServe(ctx context.Context, cfg *config.Config, timing proxy.Timing, log *slog.Logger) error {
 	certs := &certReloader{certFile: cfg.TLS.CertFile, keyFile: cfg.TLS.KeyFile}
 	if _, err := certs.get(nil); err != nil {
 		return err
@@ -56,7 +56,7 @@ func runServe(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 	verifier := token.NewVerifier(cfg.OIDC)
 	rules := rbac.NewStore(up.Databases, log)
-	srv, err := proxy.New(cfg, up, verifier, rules, log)
+	srv, err := proxy.New(cfg, up, timing, verifier, rules, log)
 	if err != nil {
 		return err
 	}

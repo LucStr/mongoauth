@@ -229,14 +229,10 @@ func (e *CommandError) Error() string {
 	return fmt.Sprintf("%s failed with MongoDB error code %d", e.Command, e.Code)
 }
 
-// NodeState reports whether the member refused because it is changing role or stopping, which says
-// nothing about the login.
-func (e *CommandError) NodeState() bool {
-	switch e.Code {
-	case 91, 189, 10107, 11600, 11602, 13435, 13436:
-		return true
-	}
-	return false
+// Denied reports whether MongoDB refused the login or the right to run the command. Atlas has a code
+// of its own, 8000, for a failed login; 334 is a user without a SCRAM-SHA-256 password.
+func (e *CommandError) Denied() bool {
+	return e.Code == Unauthorized.Code || e.Code == AuthenticationFailed.Code || e.Code == 334 || e.Code == 8000
 }
 
 // maxReply bounds an answer to one of mongoauth's own commands.

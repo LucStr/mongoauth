@@ -43,6 +43,8 @@ type Env struct {
 	Server *url.URL
 	TLS    *tls.Config
 	Tokens TokenSource
+	// Browser marks tokens that come from a browser login.
+	Browser bool
 }
 
 // Options carry what browser logins need.
@@ -57,10 +59,10 @@ type Options struct {
 	MemoryOnlyWarning string
 }
 
-// BuildEnvs turns a config checked by File.Validate into environments.
-func BuildEnvs(f *File, o Options) ([]*Env, error) {
+// BuildEnvs builds the named environments of a config checked by File.Validate.
+func BuildEnvs(f *File, names []string, o Options) ([]*Env, error) {
 	var envs []*Env
-	for _, name := range f.EnvNames() {
+	for _, name := range names {
 		ec := f.Environments[name]
 		roots, err := loadCA(cmp.Or(ec.ServerCA, f.ServerCA))
 		if err != nil {
@@ -70,7 +72,7 @@ func BuildEnvs(f *File, o Options) ([]*Env, error) {
 		if err != nil {
 			return nil, fmt.Errorf("environment %s: %w", name, err)
 		}
-		e := &Env{Name: name, Server: u, TLS: serverTLS(roots)}
+		e := &Env{Name: name, Server: u, TLS: serverTLS(roots), Browser: ec.Token.File == ""}
 		if t := ec.Token; t.File != "" {
 			e.Tokens = &FileSource{Path: t.File, Field: t.Field, StatusFile: t.StatusFile}
 		} else if e.Tokens, err = newBrowserSource(name, t, o); err != nil {
@@ -104,19 +106,19 @@ func loadCA(path string) (*x509.CertPool, error) {
 type Connector struct {
 	envs []*Env
 	log  *slog.Logger
-	// HandshakeTimeout bounds reading a client's first message; default 30 s.
-	HandshakeTimeout time.Duration
 }
 
 const (
-	// dialTimeout is below the 5 s for which clients with the printed URIs wait, so they read the reason.
-	dialTimeout      = 4 * time.Second
+	// setupTimeout is the one budget from the client's first message to the answer: token, dial,
+	// upgrade and login. It is below the 5 s that clients with the printed URIs wait, so they read why.
+	setupTimeout = 4 * time.Second
+	// handshakeTimeout bounds waiting for a client's first message.
 	handshakeTimeout = 30 * time.Second
 	maxFirstMessage  = 64 << 10
 )
 
 func New(envs []*Env, log *slog.Logger) *Connector {
-	return &Connector{envs: envs, log: log, HandshakeTimeout: handshakeTimeout}
+	return &Connector{envs: envs, log: log}
 }
 
 // Env returns the environment called name, or nil.
@@ -127,16 +129,15 @@ func (c *Connector) Env(name string) *Env {
 	return nil
 }
 
-// LogInMissing runs the browser login for every environment that needs one. Clients' connections
-// never do: a driver retries in the background, and each retry would open a browser window.
-func (c *Connector) LogInMissing(ctx context.Context) {
+// LogIn gets a token for every environment with a browser login, which opens the browser where the
+// stored one does not do. Clients' connections never do: a driver retries in the background, and each
+// retry would open a window.
+func (c *Connector) LogIn(ctx context.Context) {
 	for _, e := range c.envs {
-		_, err := e.Tokens.TokenWithoutLogin(ctx)
-		if errors.Is(err, ErrLoginRequired) {
-			c.log.Info("not logged in; logging in", "env", e.Name)
-			_, err = e.Tokens.Token(ctx)
+		if !e.Browser || ctx.Err() != nil {
+			continue
 		}
-		if err != nil && !errors.Is(err, ErrLoginInProgress) && ctx.Err() == nil {
+		if _, err := e.Tokens.Token(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("no token yet", "env", e.Name, "error", err)
 		}
 	}
@@ -147,6 +148,8 @@ func (c *Connector) Run(ctx context.Context, listeners []Listener) error {
 	if len(listeners) == 0 {
 		return errors.New("no listeners; add one under listeners: in yaml")
 	}
+	var login sync.WaitGroup
+	defer login.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var lns []net.Listener
@@ -166,7 +169,7 @@ func (c *Connector) Run(ctx context.Context, listeners []Listener) error {
 		c.log.Info("listening", "env", l.Env, "profile", l.Profile, "uri", l.URI())
 		go func() { errs <- c.Serve(ctx, ln, c.Env(l.Env), l.Profile) }()
 	}
-	go c.LogInMissing(ctx)
+	login.Go(func() { c.LogIn(ctx) })
 	var err error
 	for range lns {
 		err = cmp.Or(err, <-errs)
@@ -180,6 +183,7 @@ func (c *Connector) Run(ctx context.Context, listeners []Listener) error {
 func (c *Connector) Serve(ctx context.Context, ln net.Listener, e *Env, profile string) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer ln.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(ctx, func() { ln.Close() })()
@@ -202,7 +206,7 @@ func (c *Connector) Serve(ctx context.Context, ln net.Listener, e *Env, profile 
 // handle reads the client's first message before it dials, so a bare TCP probe never reaches serve
 // and every refusal can answer that message.
 func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile string) {
-	_ = conn.SetDeadline(time.Now().Add(c.HandshakeTimeout))
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	first, err := wire.ReadMessage(conn, maxFirstMessage)
 	refuse := func(r wire.Refusal, msg string) {
 		c.log.Warn("connection refused", "env", e.Name, "profile", profile, "reason", msg)
@@ -220,8 +224,7 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 		refuse(wire.BadValue, "mongoauth connect: the first message must be hello")
 		return
 	}
-	// The client may be gone long before a stalled issuer or serve answers.
-	setup, cancel := context.WithTimeout(ctx, c.HandshakeTimeout)
+	setup, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
 	tok, err := e.Tokens.TokenWithoutLogin(setup)
 	if err != nil {
@@ -241,8 +244,11 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 	}
 	defer up.Close()
 	defer context.AfterFunc(ctx, func() { up.Close() })()
-	if _, err := up.Write(first.Raw); err != nil {
-		refuse(wire.HostUnreachable, "mongoauth connect: "+e.Server.Host+" closed the connection")
+	if _, err = up.Write(first.Raw); err == nil {
+		_, err = br.Peek(1)
+	}
+	if err != nil {
+		refuse(wire.HostUnreachable, "mongoauth connect: "+e.Server.Host+" did not answer the login: "+err.Error())
 		return
 	}
 	_ = up.SetDeadline(time.Time{})
@@ -259,10 +265,8 @@ type httpError struct {
 func (e *httpError) Error() string { return e.msg }
 
 // open upgrades a new connection to serve for profile; the reader holds what followed the answer.
-// The connection keeps its handshake deadline, which the caller clears after its first write.
+// The connection keeps ctx's deadline, which the caller clears after the first answer.
 func (e *Env) open(ctx context.Context, profile, tok string) (net.Conn, *bufio.Reader, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
 	addr := e.Server.Host
 	if e.Server.Port() == "" {
 		addr = net.JoinHostPort(e.Server.Hostname(), "443")
@@ -273,6 +277,7 @@ func (e *Env) open(ctx context.Context, profile, tok string) (net.Conn, *bufio.R
 	}
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	u := *e.Server
 	u.Path, u.RawQuery = api.ConnectPath, url.Values{api.ProfileParam: {profile}}.Encode()
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
@@ -288,6 +293,9 @@ func (e *Env) open(ctx context.Context, profile, tok string) (net.Conn, *bufio.R
 		}
 		return http.ReadResponse(br, req)
 	}()
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return nil, nil, err

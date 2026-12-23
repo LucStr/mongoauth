@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  static:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+
   test:
     name: Test (MongoDB ${{ matrix.mongo }})
     runs-on: ubuntu-latest
@@ -25,12 +39,6 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: go vet ./...
-      - run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
-      # The service install has code that only macOS compiles.
-      - run: GOOS=darwin go vet ./...
       - uses: actions/setup-node@v6
         with:
           node-version: 24

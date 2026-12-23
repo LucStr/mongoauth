@@ -1,4 +1,4 @@
-package connect
+package main
 
 import (
 	"errors"
@@ -18,9 +18,9 @@ const (
 	serviceDescription = "mongoauth connect: local MongoDB access through mongoauth"
 )
 
-// ServiceCommand runs `mongoauth service install|uninstall [--config file]`, which installs `mongoauth
-// connect` as a launchd agent on macOS or a systemd user unit on Linux; configPath resolves --config.
-func ServiceCommand(args []string, configPath func(string) string) error {
+// serviceCmd runs `mongoauth service install|uninstall [--config file]`, which installs `mongoauth
+// connect` as a launchd agent on macOS or a systemd user unit on Linux.
+func serviceCmd(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: mongoauth service install|uninstall [--config file]")
 	}
@@ -42,42 +42,62 @@ func ServiceCommand(args []string, configPath func(string) string) error {
 	if err != nil {
 		return err
 	}
-	switch runtime.GOOS + " " + args[0] {
+	return service(runtime.GOOS, args[0], exe, cfg, home)
+}
+
+func service(goos, action, exe, cfg, home string) error {
+	domain := "gui/" + strconv.Itoa(os.Getuid())
+	plist := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
+	unit := filepath.Join(home, ".config", "systemd", "user", unitName)
+	// launchctl cannot stop an agent that is not loaded, which is no failure.
+	bootout := func() error {
+		if runCommand("launchctl", "print", domain+"/"+serviceLabel) != nil {
+			return nil
+		}
+		return runCommand("launchctl", "bootout", domain+"/"+serviceLabel)
+	}
+	switch goos + " " + action {
 	case "darwin install":
-		plist := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
 		logFile := filepath.Join(home, "Library", "Logs", "mongoauth-connect.log")
 		if err := writeFile(plist, launchdPlist(exe, cfg, logFile)); err != nil {
 			return err
 		}
-		domain := "gui/" + strconv.Itoa(os.Getuid())
-		_ = exec.Command("launchctl", "bootout", domain+"/"+serviceLabel).Run()
-		if err := run("launchctl", "bootstrap", domain, plist); err != nil {
+		if err := bootout(); err != nil {
+			return err
+		}
+		if err := runCommand("launchctl", "bootstrap", domain, plist); err != nil {
 			return err
 		}
 		fmt.Printf("installed %s; logs in %s\n", plist, logFile)
 	case "darwin uninstall":
-		_ = exec.Command("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+serviceLabel).Run()
-		return removeFile(filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist"))
+		if err := bootout(); err != nil {
+			return err
+		}
+		return removeFile(plist)
 	case "linux install":
-		unit := filepath.Join(home, ".config", "systemd", "user", unitName)
 		if err := writeFile(unit, systemdUnit(exe, cfg)); err != nil {
 			return err
 		}
-		if err := run("systemctl", "--user", "daemon-reload"); err != nil {
-			return err
-		}
-		if err := run("systemctl", "--user", "enable", "--now", unitName); err != nil {
-			return err
+		// restart, since enable --now leaves a running unit on its old binary and config.
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", unitName}, {"restart", unitName}} {
+			if err := runCommand("systemctl", append([]string{"--user"}, args...)...); err != nil {
+				return err
+			}
 		}
 		fmt.Printf("installed %s; logs: journalctl --user -u mongoauth-connect\n", unit)
 	case "linux uninstall":
-		_ = exec.Command("systemctl", "--user", "disable", "--now", unitName).Run()
-		if err := removeFile(filepath.Join(home, ".config", "systemd", "user", unitName)); err != nil {
+		if _, err := os.Stat(unit); os.IsNotExist(err) {
+			return nil
+		}
+		if err := runCommand("systemctl", "--user", "disable", "--now", unitName); err != nil {
 			return err
 		}
-		return run("systemctl", "--user", "daemon-reload")
+		if err := removeFile(unit); err != nil {
+			return err
+		}
+		return runCommand("systemctl", "--user", "daemon-reload")
 	default:
-		return fmt.Errorf("mongoauth service %s is not supported on %s", args[0], runtime.GOOS)
+		return fmt.Errorf("mongoauth service %s is not supported on %s", action, goos)
 	}
 	return nil
 }
@@ -128,7 +148,8 @@ func removeFile(path string) error {
 	return nil
 }
 
-func run(name string, args ...string) error {
+// runCommand is replaced by tests.
+var runCommand = func(name string, args ...string) error {
 	out, err := exec.Command(name, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))

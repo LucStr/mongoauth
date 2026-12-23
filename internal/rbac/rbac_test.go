@@ -59,6 +59,9 @@ func TestLint(t *testing.T) {
 		{"wrong apiVersion and kind", "apiVersion: chauth.dev/v1alpha1\nkind: ChRole\nmetadata: {name: x}\nspec: {}\n", nil,
 			[]string{"a.yaml:1: apiVersion must be mongoauth.dev/v1alpha1", "a.yaml:2: kind must be MongoRole or MongoRoleBinding"}},
 		{"a field given twice", header + "kind: MongoRole\nmetadata: {name: x}\nspec:\n  rows: []\n  rows: [{identifier: '*', actions: [write]}]\n", nil, []string{"a.yaml:6: field spec.rows is given twice"}},
+		{"an alias for an action", header + "kind: MongoRole\nmetadata: {name: &write read}\nspec: {rows: [{identifier: '*', actions: [*write]}]}\n", nil, []string{"actions must be plain strings", "* []: " + cannot}},
+		{"an alias for a key", header + "kind: MongoRole\nmetadata: {name: &rows x}\nspec: {*rows : []}\n", nil, []string{"spec has a key that is not a plain string", "spec.rows is required"}},
+		{"an action that is no string", role("x", "{identifier: '*', actions: [read, 1]}"), nil, []string{"actions must be plain strings"}},
 		{"empty file", "# nothing\n---\n", nil, []string{"a.yaml:1: file has no MongoRole or MongoRoleBinding"}},
 		{"broken YAML", header + "kind: MongoRole\nmetadata: {name: x\n", nil, []string{"a.yaml:2: yaml: line 2:"}},
 	}

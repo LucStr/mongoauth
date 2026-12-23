@@ -6,7 +6,7 @@ serve resolves the member list and polls each member every 5 s. A secondary is h
 
 - A member that reports another role loses its connections at once.
 - The pin moves after three bad polls in a row, and then the old member's connections are cut, so no pool spans two members. It does not move back.
-- A primary that only misses polls keeps its connections until another primary is seen: the network between serve and the primary may be what failed.
+- A primary that only misses polls keeps its connections until another primary is seen: the network between serve and the primary may be what failed. After three missed polls it gets no new ones.
 - serve remembers the highest election it has seen. A primary of an older one, cut off from the others, never gets writes back.
 - A new connection checks the role in its own hello and joins the active set under the lock that moves the pin, so none slips past a cut.
 

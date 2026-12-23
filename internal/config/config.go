@@ -83,15 +83,6 @@ type Limits struct {
 	PreAuthMaxBytes int `json:"preAuthMaxBytes"`
 	// UpstreamTimeout bounds dialing a member and logging in to it.
 	UpstreamTimeout Duration `json:"upstreamTimeout"`
-	PollInterval    Duration `json:"pollInterval"`
-	PollTimeout     Duration `json:"pollTimeout"`
-	// MaxLag is how far a secondary may be behind the newest member and still be read.
-	MaxLag Duration `json:"maxLag"`
-	// CheckInterval is how often each profile's login is checked again; CheckRetry is the first wait after a failure.
-	CheckInterval Duration `json:"checkInterval"`
-	CheckRetry    Duration `json:"checkRetry"`
-	// ProfileGrace is how long a new process waits for every profile before it turns ready with some.
-	ProfileGrace Duration `json:"profileGrace"`
 }
 
 type Instance struct {
@@ -171,12 +162,6 @@ func (c *Config) ApplyDefaults() {
 	setDefault(&l.HandshakeTimeout, Duration(10*time.Second))
 	setDefault(&l.PreAuthMaxBytes, 64<<10)
 	setDefault(&l.UpstreamTimeout, Duration(15*time.Second))
-	setDefault(&l.PollInterval, Duration(5*time.Second))
-	setDefault(&l.PollTimeout, Duration(2*time.Second))
-	setDefault(&l.MaxLag, Duration(time.Minute))
-	setDefault(&l.CheckInterval, Duration(10*time.Minute))
-	setDefault(&l.CheckRetry, Duration(time.Second))
-	setDefault(&l.ProfileGrace, Duration(2*time.Minute))
 }
 
 func (c *Config) Validate() error {
@@ -203,13 +188,17 @@ func (c *Config) Validate() error {
 	if _, _, err := net.SplitHostPort(c.Listen.HTTP); err != nil {
 		add("listen.http %q must be host:port", c.Listen.HTTP)
 	}
+	if h := *c.Listen.Health; h != "" {
+		if _, _, err := net.SplitHostPort(h); err != nil {
+			add("listen.health %q must be host:port, or empty to disable it", h)
+		}
+	}
 	l := c.Limits
 	for _, d := range []struct {
 		name string
 		v    Duration
 	}{{"rbac.reloadInterval", c.RBAC.ReloadInterval}, {"limits.maxConnectionAge", l.MaxConnectionAge}, {"limits.handshakeTimeout", l.HandshakeTimeout},
-		{"limits.upstreamTimeout", l.UpstreamTimeout}, {"limits.pollInterval", l.PollInterval}, {"limits.pollTimeout", l.PollTimeout}, {"limits.maxLag", l.MaxLag},
-		{"limits.checkInterval", l.CheckInterval}, {"limits.checkRetry", l.CheckRetry}, {"limits.profileGrace", l.ProfileGrace}} {
+		{"limits.upstreamTimeout", l.UpstreamTimeout}} {
 		if d.v <= 0 {
 			add("%s must be positive", d.name)
 		}

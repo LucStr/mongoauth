@@ -63,9 +63,11 @@ func TestSelection(t *testing.T) {
 			{seen: seen{a: secondary(0), b: primary("2"), c: secondary(0)}, writes: b, reads: a, cutWrite: "no longer primary", cutRead: "no longer secondary"}}},
 		{"a pinned member that is recovering is left at once", []round{first,
 			{seen: seen{a: primary("1"), b: {Role: Other}, c: secondary(0)}, writes: a, reads: c, cutRead: "no longer secondary"}}},
-		{"a primary that misses polls keeps its connections until another is seen", []round{first,
+		{"a silent primary keeps its connections until another is seen, but gets no new ones after three polls", []round{first,
 			{seen: seen{b: secondary(0), c: secondary(0)}, writes: a, reads: b}, {seen: seen{b: secondary(0), c: secondary(0)}, writes: a, reads: b},
+			{seen: seen{b: secondary(0), c: secondary(0)}, reads: b}, {seen: ok, writes: a, reads: b},
 			{seen: seen{b: secondary(0), c: secondary(0)}, writes: a, reads: b}, {seen: seen{b: secondary(0), c: secondary(0)}, writes: a, reads: b},
+			{seen: seen{b: secondary(0), c: secondary(0)}, reads: b},
 			{seen: seen{b: secondary(0), c: primary("2")}, writes: c, reads: b, cutWrite: "another node became primary"}}},
 		{"a primary that stepped down leaves none", []round{first,
 			{seen: seen{a: secondary(0), b: secondary(0), c: secondary(0)}, reads: b, cutWrite: "no longer primary"}}},
@@ -86,15 +88,16 @@ func TestSelection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			top := New(Options{MaxLag: time.Minute, Log: slog.New(slog.DiscardHandler)})
+			cut, open := map[Role]string{}, map[Role]bool{}
 			for i, r := range tt.rounds {
-				cut := map[Role]string{}
+				// One connection per role stays open from round to round until it is cut.
+				clear(cut)
 				for _, role := range []Role{Primary, Secondary} {
-					if addr, err := top.Select(role); err == nil {
-						leave, err := top.Join(role, addr, func(reason string) { cut[role] += reason })
-						if err != nil {
+					if addr, err := top.Select(role); err == nil && !open[role] {
+						open[role] = true
+						if _, err := top.Join(role, addr, func(reason string) { cut[role], open[role] = reason, false }); err != nil {
 							t.Fatal(err)
 						}
-						defer leave()
 					}
 				}
 				members := r.members
@@ -145,6 +148,7 @@ func TestRun(t *testing.T) {
 	lookups := make(chan int, 100)
 	n := 0
 	top := New(Options{Interval: 5 * time.Millisecond, Timeout: 20 * time.Millisecond, MaxLag: time.Minute, Log: slog.New(slog.DiscardHandler),
+		Retain: func([]string) {},
 		Resolve: func(context.Context) ([]string, error) {
 			n++
 			select {

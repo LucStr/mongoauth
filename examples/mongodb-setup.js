@@ -1,5 +1,5 @@
-// Upstream users mongoauth needs for the served databases catalog and orders. Run it once with mongosh
-// as an administrator, with your own databases and passwords; the tests run this file as is.
+// Upstream users mongoauth needs for the served databases catalog and orders, on a self-hosted replica
+// set; Atlas has none of these commands. Run it once with mongosh as an administrator, with your own databases and passwords; the tests run this file as is.
 const databases = ["catalog", "orders"];
 const admin = db.getSiblingDB("admin");
 

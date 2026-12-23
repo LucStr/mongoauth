@@ -18,6 +18,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/api"
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
+	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
 // rawClient speaks MongoDB's framing by hand, to send what no driver sends.
@@ -82,7 +83,10 @@ func (c *rawClient) answer(id uint32) (bson.Raw, error) {
 // TestFirstMessage sends bad first messages to serve and to the connector: a readable one is
 // answered with the reason, anything else closes the connection, and serve keeps working.
 func TestFirstMessage(t *testing.T) {
-	p := startServe(t, func(c *config.Config) bool { c.Limits.HandshakeTimeout = config.Duration(2 * time.Second); return true })
+	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
+		c.Limits.HandshakeTimeout = config.Duration(2 * time.Second)
+		return true
+	})
 	tok := shared.Issuer.Token(mongotest.Claims{})
 	uri := p.startConnect(t, listener{profile: "read", token: tok})[0]
 	local := strings.Split(strings.TrimPrefix(uri, "mongodb://"), "/")[0]
@@ -196,7 +200,7 @@ func TestMetadataLimits(t *testing.T) {
 // handshake timeout, upgraded ones no longer count as pre-auth but do count in total, and HTTP/2 is
 // never negotiated.
 func TestConnectionLimits(t *testing.T) {
-	p := startServe(t, func(c *config.Config) bool {
+	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool {
 		c.Limits.MaxPreAuthConnections, c.Limits.MaxConnections = 3, 5
 		c.Limits.HandshakeTimeout = config.Duration(2 * time.Second)
 		return true

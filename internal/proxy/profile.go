@@ -155,14 +155,14 @@ func (s *Server) watch(ctx context.Context, p *profile) {
 		s.log.Error("profile refused", "profile", string(p.name), "error", p.loginErr)
 		return
 	}
-	first := time.Duration(s.cfg.Limits.CheckRetry)
+	first := s.timing.CheckRetry
 	fails, retry := 0, first
 	for {
 		err := s.check(ctx, p)
 		if ctx.Err() != nil {
 			return
 		}
-		next := time.Duration(s.cfg.Limits.CheckInterval)
+		next := s.timing.CheckInterval
 		if err == nil {
 			fails, retry = 0, first
 			if p.set(true, nil) {

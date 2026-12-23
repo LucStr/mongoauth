@@ -33,8 +33,23 @@ import (
 
 const scope = "github.com/LucStr/mongoauth/internal/proxy"
 
+// Timing is how often members and profiles are looked at; only tests differ from DefaultTiming.
+type Timing struct {
+	PollInterval, PollTimeout time.Duration
+	// MaxLag is how far a secondary may be behind the newest member and still be read.
+	MaxLag time.Duration
+	// CheckRetry is the first wait after a failed profile check.
+	CheckInterval, CheckRetry time.Duration
+	// ProfileGrace is how long a new process waits for every profile before it turns ready with some.
+	ProfileGrace time.Duration
+}
+
+var DefaultTiming = Timing{PollInterval: 5 * time.Second, PollTimeout: 2 * time.Second, MaxLag: time.Minute,
+	CheckInterval: 10 * time.Minute, CheckRetry: time.Second, ProfileGrace: 2 * time.Minute}
+
 type Server struct {
 	cfg      *config.Config
+	timing   Timing
 	verifier *token.Verifier
 	rules    *rbac.Store
 	log      *slog.Logger
@@ -61,7 +76,7 @@ type Server struct {
 }
 
 // New prepares the proxy for the databases and logins in up; it connects to nothing until Start.
-func New(cfg *config.Config, up *config.Upstream, verifier *token.Verifier, rules *rbac.Store, log *slog.Logger) (*Server, error) {
+func New(cfg *config.Config, up *config.Upstream, timing Timing, verifier *token.Verifier, rules *rbac.Store, log *slog.Logger) (*Server, error) {
 	in := cfg.Instances[0]
 	seeds, err := in.Seeds()
 	if err != nil {
@@ -73,7 +88,7 @@ func New(cfg *config.Config, up *config.Upstream, verifier *token.Verifier, rule
 	}
 	l := cfg.Limits
 	s := &Server{
-		cfg: cfg, verifier: verifier, rules: rules, log: log, tracer: otel.Tracer(scope),
+		cfg: cfg, timing: timing, verifier: verifier, rules: rules, log: log, tracer: otel.Tracer(scope),
 		databases: up.Databases, names: rbac.Profiles(up.Databases), profiles: map[rbac.Profile]*profile{},
 		upTLS: upTLS, prober: &upstream.Prober{TLS: upTLS}, userConns: map[string]int{},
 		limits: &limiter{max: l.MaxConnections, maxPreAuth: l.MaxPreAuthConnections, maxPreAuthPerIP: l.MaxPreAuthConnectionsPerIP, perIP: map[string]int{}},
@@ -85,15 +100,8 @@ func New(cfg *config.Config, up *config.Upstream, verifier *token.Verifier, rule
 	}
 	resolver := &upstream.Resolver{Seeds: seeds}
 	s.topo = topology.New(topology.Options{
-		Resolve: func(ctx context.Context) ([]string, error) {
-			members, err := resolver.Resolve(ctx)
-			if err == nil {
-				s.prober.Retain(members)
-			}
-			return members, err
-		},
-		Poll: s.prober.Poll, Log: log,
-		Interval: time.Duration(l.PollInterval), Timeout: time.Duration(l.PollTimeout), MaxLag: time.Duration(l.MaxLag),
+		Resolve: resolver.Resolve, Poll: s.prober.Poll, Retain: s.prober.Retain, Log: log,
+		Interval: timing.PollInterval, Timeout: timing.PollTimeout, MaxLag: timing.MaxLag,
 	})
 	if err := s.registerGauges(); err != nil {
 		return nil, err
@@ -195,7 +203,7 @@ func (s *Server) Ready() error {
 			failing = append(failing, fmt.Errorf("profile %s: %w", name, err))
 		}
 	}
-	if len(failing) == len(s.names) || len(failing) > 0 && time.Since(s.started) < time.Duration(s.cfg.Limits.ProfileGrace) {
+	if len(failing) == len(s.names) || len(failing) > 0 && time.Since(s.started) < s.timing.ProfileGrace {
 		return errors.Join(failing...)
 	}
 	s.ready = true
@@ -366,24 +374,21 @@ func (s *Server) begin(parent context.Context) (ctx context.Context, finish func
 	start := time.Now()
 	ctx, span := s.tracer.Start(parent, "mongoauth.connect", trace.WithSpanKind(trace.SpanKindServer))
 	a = &attempt{grant: &grant{}}
-	var once sync.Once
 	return ctx, func(decision, reason string) {
-		once.Do(func() {
-			span.SetAttributes(
-				attribute.String("mongoauth.sub", a.grant.Subject), attribute.String("mongoauth.user", a.grant.Username),
-				attribute.StringSlice("mongoauth.groups", a.grant.Groups), attribute.String("mongoauth.client_id", a.grant.ClientID),
-				attribute.StringSlice("mongoauth.bindings", a.grant.bindings), attribute.String(ProfileAttribute, a.profile),
-				attribute.String("mongoauth.node", a.node), attribute.Int64("mongoauth.upstream_connection_id", a.upstreamID),
-				attribute.String("mongoauth.decision", decision), attribute.String("mongoauth.reason", reason),
-			)
-			if decision != "allow" {
-				span.SetStatus(codes.Error, reason)
-			}
-			span.End()
-			s.log.InfoContext(ctx, "connect", "sub", a.grant.Subject, "user", a.grant.Username, "groups", a.grant.Groups, "client_id", a.grant.ClientID, "bindings", a.grant.bindings,
-				"profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
-				"decision", decision, "reason", reason, "duration_ms", time.Since(start).Milliseconds())
-		})
+		span.SetAttributes(
+			attribute.String("mongoauth.sub", a.grant.Subject), attribute.String("mongoauth.user", a.grant.Username),
+			attribute.StringSlice("mongoauth.groups", a.grant.Groups), attribute.String("mongoauth.client_id", a.grant.ClientID),
+			attribute.StringSlice("mongoauth.bindings", a.grant.bindings), attribute.String(ProfileAttribute, a.profile),
+			attribute.String("mongoauth.node", a.node), attribute.Int64("mongoauth.upstream_connection_id", a.upstreamID),
+			attribute.String("mongoauth.decision", decision), attribute.String("mongoauth.reason", reason),
+		)
+		if decision != "allow" {
+			span.SetStatus(codes.Error, reason)
+		}
+		span.End()
+		s.log.InfoContext(ctx, "connect", "sub", a.grant.Subject, "user", a.grant.Username, "groups", a.grant.Groups, "client_id", a.grant.ClientID, "bindings", a.grant.bindings,
+			"profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
+			"decision", decision, "reason", reason, "duration_ms", time.Since(start).Milliseconds())
 	}, a
 }
 

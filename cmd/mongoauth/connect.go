@@ -50,22 +50,23 @@ func loadConnect(path string) (*connect.File, error) {
 func connectCmd(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	path := fs.String("config", "", "connect.yaml (default $MONGOAUTH_CONFIG, else the user config directory)")
-	callbackPort := fs.Int("callback-port", defaultCallbackPort, "loopback port of the login redirect; 0 picks a free port")
 	_ = fs.Parse(args)
 
 	f, err := loadConnect(configPath(*path))
 	if err != nil {
 		return err
 	}
-	port := *callbackPort
-	if f.CallbackPort != nil && !flagSet(fs, "callback-port") {
-		port = *f.CallbackPort
-	}
-	return runConnect(context.Background(), f, port, newLog())
+	return runConnect(context.Background(), f, newLog())
 }
 
-func runConnect(ctx context.Context, f *connect.File, callbackPort int, log *slog.Logger) error {
-	c, err := newConnector(f, callbackPort, log)
+func runConnect(ctx context.Context, f *connect.File, log *slog.Logger) error {
+	var served []string
+	for _, l := range f.Listeners {
+		if !slices.Contains(served, l.Env) {
+			served = append(served, l.Env)
+		}
+	}
+	c, err := newConnector(f, served, log, "")
 	if err != nil {
 		return err
 	}
@@ -80,13 +81,11 @@ var (
 	browser                     = openBrowser
 )
 
-func newConnector(f *connect.File, callbackPort int, log *slog.Logger) (*connect.Connector, error) {
-	return newConnectorWarning(f, callbackPort, log, "")
-}
-
-func newConnectorWarning(f *connect.File, callbackPort int, log *slog.Logger, memoryOnly string) (*connect.Connector, error) {
-	envs, err := connect.BuildEnvs(f, connect.Options{
-		Store: keychain, OpenBrowser: browser, CallbackPort: callbackPort, Log: log, MemoryOnlyWarning: memoryOnly,
+// newConnector builds only the named environments; memoryOnly replaces connect's warning about a
+// keychain that keeps nothing.
+func newConnector(f *connect.File, names []string, log *slog.Logger, memoryOnly string) (*connect.Connector, error) {
+	envs, err := connect.BuildEnvs(f, names, connect.Options{
+		Store: keychain, OpenBrowser: browser, CallbackPort: callbackPortOf(f), Log: log, MemoryOnlyWarning: memoryOnly,
 	})
 	if err != nil {
 		return nil, err
@@ -120,7 +119,7 @@ func lsCmd(args []string) error {
 }
 
 func runLs(ctx context.Context, f *connect.File, names []string, log *slog.Logger) error {
-	c, err := newConnectorWarning(f, callbackPortOf(f), log, shortLivedMemoryOnly)
+	c, err := newConnector(f, names, log, shortLivedMemoryOnly)
 	if err != nil {
 		return err
 	}
@@ -160,7 +159,7 @@ func loginCmd(args []string, logout bool) error {
 const shortLivedMemoryOnly = "no unlocked keychain; token kept in memory only and lost when this command exits; `mongoauth connect` logs in itself"
 
 func runLogin(ctx context.Context, f *connect.File, name string, log *slog.Logger) error {
-	c, err := newConnectorWarning(f, callbackPortOf(f), log, shortLivedMemoryOnly)
+	c, err := newConnector(f, []string{name}, log, shortLivedMemoryOnly)
 	if err != nil {
 		return err
 	}
@@ -170,23 +169,18 @@ func runLogin(ctx context.Context, f *connect.File, name string, log *slog.Logge
 	return c.PrintAccess(ctx, os.Stdout, os.Stderr, []string{name}, f.Listeners)
 }
 
-func serviceCmd(args []string) error {
-	return connect.ServiceCommand(args, configPath)
-}
-
 func openBrowser(url string) error {
+	name, args := "xdg-open", []string{url}
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", url).Start()
+		name = "open"
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
-	default:
-		return exec.Command("xdg-open", url).Start()
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", url}
 	}
-}
-
-func flagSet(fs *flag.FlagSet, name string) bool {
-	set := false
-	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
-	return set
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

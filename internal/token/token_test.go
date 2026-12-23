@@ -2,6 +2,8 @@ package token
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -125,16 +127,19 @@ func TestUnknownKeyRefetch(t *testing.T) {
 // take away the keys that work.
 func TestKeySetWithoutKeys(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	bodies := make(chan any, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(<-bodies) }))
 	defer srv.Close()
-	set := &keySet{url: srv.URL}
+	set := &keySet{url: srv.URL, algs: []string{"RS256"}}
 	bodies <- jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}}
 	if _, err := set.fetch(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]any{"empty": map[string]any{"keys": []any{}}, "encryption key only": map[string]any{"keys": []any{
-		jose.JSONWebKey{Key: &key.PublicKey, KeyID: "k2", Algorithm: "RSA-OAEP", Use: "enc"}}}, "no list": map[string]any{}} {
+		jose.JSONWebKey{Key: &key.PublicKey, KeyID: "k2", Algorithm: "RSA-OAEP", Use: "enc"}}}, "no list": map[string]any{},
+		"key for another algorithm": jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k2", Algorithm: "PS512", Use: "sig"}}},
+		"key of another type":       jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &ec.PublicKey, KeyID: "k2", Use: "sig"}}}} {
 		set.failedAt = time.Time{}
 		bodies <- body
 		if _, err := set.fetch(context.Background()); err == nil {
@@ -157,5 +162,38 @@ func TestDiscoveryTimeout(t *testing.T) {
 	defer close(release)
 	if err := NewVerifier(config.OIDC{Issuer: srv.URL}).discover(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("err %v, want a timeout", err)
+	}
+}
+
+// TestFetchOutlivesRequest: a client that goes away while its token makes serve fetch the keys does
+// not fail the fetch that other tokens wait for.
+func TestFetchOutlivesRequest(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}})
+	}))
+	defer srv.Close()
+	signer, _ := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: key, KeyID: "k1"}}, nil)
+	raw, _ := jwt.Signed(signer).Claims(map[string]any{}).Serialize()
+	set := &keySet{url: srv.URL, algs: []string{"RS256"}}
+	if _, err := set.VerifySignature(ctx, raw); err != nil {
+		t.Errorf("the fetch ended with its request: %v", err)
+	}
+}
+
+// TestRedirects: the issuer's documents are read only from the address that was checked.
+func TestRedirects(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a redirect was followed") }))
+	defer target.Close()
+	srv := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer srv.Close()
+	if err := NewVerifier(config.OIDC{Issuer: srv.URL}).discover(context.Background()); err == nil {
+		t.Error("discovery accepted a redirect")
+	}
+	if _, err := (&keySet{url: srv.URL}).fetch(context.Background()); err == nil {
+		t.Error("the key fetch accepted a redirect")
 	}
 }

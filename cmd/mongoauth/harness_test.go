@@ -28,6 +28,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/connect"
 	"github.com/LucStr/mongoauth/internal/mongotest"
+	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
 var shared *mongotest.Env
@@ -123,7 +124,7 @@ type proxyUnderTest struct {
 }
 
 // startServe runs serve with fast timings and waits until it is ready unless change returns false.
-func startServe(t *testing.T, change func(*config.Config) (wait bool)) *proxyUnderTest {
+func startServe(t *testing.T, change func(*config.Config, *proxy.Timing) (wait bool)) *proxyUnderTest {
 	t.Helper()
 	if shared == nil {
 		t.Skip("needs Docker; skipped with -short")
@@ -142,7 +143,6 @@ cliClientId: %s
 tls: {certFile: %s, keyFile: %s}
 oidc: {issuer: %s, audience: %s, allowedClients: [%s, %s]}
 rbac: {dir: %s, reloadInterval: 200ms}
-limits: {pollInterval: 300ms, pollTimeout: 1s, checkInterval: 1s, checkRetry: 200ms}
 instances:
   - name: main
     uri: mongodb://%s
@@ -154,10 +154,13 @@ instances:
 	if err != nil {
 		t.Fatal(err)
 	}
-	wait := change == nil || change(cfg)
+	timing := proxy.DefaultTiming
+	timing.PollInterval, timing.PollTimeout = 300*time.Millisecond, time.Second
+	timing.CheckInterval, timing.CheckRetry = time.Second, 200*time.Millisecond
+	wait := change == nil || change(cfg, &timing)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runServe(ctx, cfg, slog.New(slog.NewJSONHandler(p.log, nil))) }()
+	go func() { done <- runServe(ctx, cfg, timing, slog.New(slog.NewJSONHandler(p.log, nil))) }()
 	var once sync.Once
 	var stopErr error
 	p.stop = func() error {
@@ -251,7 +254,7 @@ func (p *proxyUnderTest) startConnect(t *testing.T, listeners ...listener) []str
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runConnect(ctx, f, 0, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
+	go func() { done <- runConnect(ctx, f, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {

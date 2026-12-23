@@ -97,12 +97,12 @@ func Observe(hello bson.Raw) topology.Observation {
 	return o
 }
 
-// ErrRejected marks an answer that proves a profile's login or rights wrong, unlike a member that
-// could not be reached or was changing role.
+// ErrRejected marks an answer that proves a profile's login or rights wrong. Every other failure is
+// about the member or the way to it.
 var ErrRejected = errors.New("rejected")
 
 func rejected(err error) error {
-	if ce := (*wire.CommandError)(nil); errors.As(err, &ce) && !ce.NodeState() {
+	if ce := (*wire.CommandError)(nil); errors.As(err, &ce) && ce.Denied() {
 		return fmt.Errorf("%w: %w", ErrRejected, err)
 	}
 	return err
@@ -125,23 +125,30 @@ func (p *Prober) Poll(ctx context.Context, addr string) (topology.Observation, e
 		if d, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(d)
 		}
-		if hello, err := wire.Run(conn, bson.D{{Key: "hello", Value: 1}}); err == nil {
-			p.keep(addr, conn)
-			return Observe(hello), nil
+		if o, err := p.ask(ctx, addr, conn, bson.D{{Key: "hello", Value: 1}}); err == nil {
+			return o, nil
 		}
-		conn.Close()
 	}
 	conn, err := Dial(ctx, addr, p.TLS)
 	if err != nil {
 		return topology.Observation{}, err
 	}
-	hello, err := wire.Run(conn, wire.UpstreamHello("mongoauth", nil))
+	return p.ask(ctx, addr, conn, wire.UpstreamHello("mongoauth", nil))
+}
+
+// ask sends hello on conn and keeps conn for the next poll, or closes it when that fails or ctx ends.
+func (p *Prober) ask(ctx context.Context, addr string, conn net.Conn, hello bson.D) (topology.Observation, error) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	reply, err := wire.Run(conn, hello)
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return topology.Observation{}, err
 	}
 	p.keep(addr, conn)
-	return Observe(hello), nil
+	return Observe(reply), nil
 }
 
 func (p *Prober) keep(addr string, conn net.Conn) {

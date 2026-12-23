@@ -34,12 +34,6 @@ limits:
   handshakeTimeout: 10s             # TLS plus request headers, and again for the client's first message
   preAuthMaxBytes: 65536            # request headers, and separately the client's first message
   upstreamTimeout: 15s              # dialing a member and logging in
-  pollInterval: 5s                  # how often the member list is resolved and each member polled
-  pollTimeout: 2s                   # for each poll
-  maxLag: 1m                        # a secondary this far behind the newest member is not read
-  checkInterval: 10m                # how often each profile's login and rights are checked again
-  checkRetry: 1s                    # first wait after a failed check; it doubles up to ten times this
-  profileGrace: 2m                  # how long a new process waits for every profile before it turns ready with some
 
 instances:                          # exactly one
   - name: main                                        # required

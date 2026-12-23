@@ -3,6 +3,9 @@ package token
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,7 +64,7 @@ func (v *Verifier) Start(ctx context.Context, log *slog.Logger) {
 }
 
 func (v *Verifier) discover(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, discoverTimeout)
+	ctx, cancel := context.WithTimeout(oidc.ClientContext(ctx, client), discoverTimeout)
 	defer cancel()
 	provider, err := oidc.NewProvider(ctx, v.cfg.Issuer)
 	if err != nil {
@@ -87,7 +90,7 @@ func (v *Verifier) discover(ctx context.Context) error {
 	if len(algs) == 0 {
 		algs = []string{oidc.RS256}
 	}
-	keys := &keySet{url: meta.JWKSURL, every: refetchEvery}
+	keys := &keySet{url: meta.JWKSURL, every: refetchEvery, algs: algs}
 	if _, err := keys.fetch(ctx); err != nil {
 		return err
 	}
@@ -98,6 +101,9 @@ func (v *Verifier) discover(ctx context.Context) error {
 
 var asymmetricAlgs = []jose.SignatureAlgorithm{jose.RS256, jose.RS384, jose.RS512, jose.ES256, jose.ES384, jose.ES512,
 	jose.PS256, jose.PS384, jose.PS512, jose.EdDSA}
+
+// client follows no redirect: the issuer's addresses are checked, a redirect's target would not be.
+var client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 // discoverTimeout bounds one attempt, so an issuer that accepts and never answers is retried.
 var discoverTimeout = 15 * time.Second
@@ -114,6 +120,8 @@ const retryAfter = time.Second
 type keySet struct {
 	url   string
 	every time.Duration
+	// algs are the signing algorithms the verifier accepts.
+	algs []string
 
 	mu        sync.Mutex
 	keys      []jose.JSONWebKey
@@ -137,7 +145,8 @@ func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 		return payload, nil
 	}
 	known := k.knows(kid)
-	fetched, err := k.fetch(ctx)
+	// The fetch serves every waiting token, so it outlives the request that happened to start it.
+	fetched, err := k.fetch(context.WithoutCancel(ctx))
 	if payload, ok := k.verify(jws, kid); ok {
 		return payload, nil
 	}
@@ -159,6 +168,24 @@ func (k *keySet) knows(kid string) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return kid == "" || slices.ContainsFunc(k.keys, func(key jose.JSONWebKey) bool { return key.KeyID == kid })
+}
+
+// signs reports whether key fits one of the accepted algorithms, by its own alg or by its type.
+func (k *keySet) signs(key jose.JSONWebKey) bool {
+	if key.Algorithm != "" {
+		return slices.Contains(k.algs, key.Algorithm)
+	}
+	return slices.ContainsFunc(k.algs, func(alg string) bool {
+		switch pub := key.Key.(type) {
+		case *rsa.PublicKey:
+			return alg[:2] == "RS" || alg[:2] == "PS"
+		case *ecdsa.PublicKey:
+			return alg == map[int]string{256: string(jose.ES256), 384: string(jose.ES384), 521: string(jose.ES512)}[pub.Curve.Params().BitSize]
+		case ed25519.PublicKey:
+			return alg == string(jose.EdDSA)
+		}
+		return false
+	})
 }
 
 func (k *keySet) verify(jws *jose.JSONWebSignature, kid string) ([]byte, bool) {
@@ -203,7 +230,7 @@ func (k *keySet) get(ctx context.Context) ([]jose.JSONWebKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +247,7 @@ func (k *keySet) get(ctx context.Context) ([]jose.JSONWebKey, error) {
 	var keys []jose.JSONWebKey
 	for _, raw := range set.Keys {
 		var key jose.JSONWebKey
-		if json.Unmarshal(raw, &key) == nil && key.Use != "enc" && key.IsPublic() {
+		if json.Unmarshal(raw, &key) == nil && key.Use != "enc" && key.IsPublic() && k.signs(key) {
 			keys = append(keys, key)
 		}
 	}

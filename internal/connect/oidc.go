@@ -12,18 +12,19 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/LucStr/mongoauth/internal/config"
 )
 
-// loginMu lets one browser login hold the callback port at a time, so a second environment's
-// login waits instead of failing to bind; it is always taken after browserSource.mu.
-var loginMu sync.Mutex
-
 // oidcClient bounds every issuer call, so a stalled issuer cannot hold a token fetch forever.
-var oidcClient = &http.Client{Timeout: 30 * time.Second}
+// It follows no redirect, whose target would get the login code or the refresh token unchecked.
+var oidcClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// errInvalidGrant is the issuer's answer that a refresh token is used up, revoked or expired.
+var errInvalidGrant = errors.New("invalid_grant")
 
 type discovery struct {
 	Issuer                string `json:"issuer"`
@@ -70,11 +71,6 @@ func discover(ctx context.Context, issuer string) (*discovery, error) {
 
 // login runs the authorization code flow with PKCE through the browser and a loopback redirect.
 func (c *browserSource) login(ctx context.Context, d *discovery) (*tokenResponse, error) {
-	loginMu.Lock()
-	defer loginMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	verifier := randomString(32)
 	challenge := sha256.Sum256([]byte(verifier))
 	state := randomString(16)
@@ -95,10 +91,13 @@ func (c *browserSource) login(ctx context.Context, d *discovery) (*tokenResponse
 			return
 		}
 		q := r.URL.Query()
+		// Any page can send the browser here, so a foreign answer does not end the login.
+		if q.Get("state") != state {
+			http.Error(w, "mongoauth: this answer belongs to another login", http.StatusBadRequest)
+			return
+		}
 		var res result
 		switch {
-		case q.Get("state") != state:
-			res.err = errors.New("login: state mismatch")
 		case q.Get("error") != "":
 			res.err = fmt.Errorf("login: %s: %s", q.Get("error"), q.Get("error_description"))
 		default:
@@ -179,6 +178,9 @@ func (c *browserSource) tokenRequest(ctx context.Context, d *discovery, form url
 	var t tokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {
 		return nil, fmt.Errorf("token endpoint: %s", resp.Status)
+	}
+	if t.Error == "invalid_grant" {
+		return nil, fmt.Errorf("%w: %s", errInvalidGrant, t.ErrorDescription)
 	}
 	if t.Error != "" {
 		return nil, fmt.Errorf("token endpoint: %s: %s", t.Error, t.ErrorDescription)

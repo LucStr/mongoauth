@@ -19,11 +19,7 @@ type FileSource struct {
 	Field string
 	// StatusFile, when it exists, explains a missing or stale token better than the path can.
 	StatusFile string
-	now        func() time.Time
 }
-
-// freshFor is how long a token must still be valid to be handed out.
-const freshFor = 10 * time.Second
 
 func (f *FileSource) Token(context.Context) (string, error) {
 	tok, err := f.read()
@@ -34,11 +30,7 @@ func (f *FileSource) Token(context.Context) (string, error) {
 	if err != nil {
 		return "", f.explain(fmt.Errorf("the token file %s holds no token", f.Path))
 	}
-	now := time.Now
-	if f.now != nil {
-		now = f.now
-	}
-	if !exp.IsZero() && exp.Before(now().Add(freshFor)) {
+	if !exp.IsZero() && !time.Now().Before(exp) {
 		return "", f.explain(fmt.Errorf("the token in %s expired at %s; it is not renewed here, so start again with a new one", f.Path, exp.UTC().Format("15:04 UTC on 2006-01-02")))
 	}
 	return tok, nil

@@ -17,6 +17,7 @@ import (
 	"github.com/LucStr/mongoauth/internal/api"
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
+	"github.com/LucStr/mongoauth/internal/proxy"
 )
 
 // TestDecisions: what each token may open, by profile list and by the answer of /v1/connect. A
@@ -151,7 +152,7 @@ func TestProfilesReachOnlyTheirDatabase(t *testing.T) {
 // log, each has a connection limit of their own, and no secret is logged.
 func TestTwoHolders(t *testing.T) {
 	ctx := testContext(t)
-	p := startServe(t, func(c *config.Config) bool { c.Limits.MaxConnectionsPerUser = 8; return true })
+	p := startServe(t, func(c *config.Config, tm *proxy.Timing) bool { c.Limits.MaxConnectionsPerUser = 8; return true })
 	tokens := []string{shared.Issuer.Token(mongotest.Claims{User: "alice@example.com"}), shared.Issuer.Token(mongotest.Claims{User: "bob@example.com"})}
 	uris := p.startConnect(t, listener{profile: "read", token: tokens[0]}, listener{profile: "read", token: tokens[1]})
 	for i, uri := range uris {

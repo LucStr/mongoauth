@@ -98,11 +98,11 @@ func TestLockedKeychain(t *testing.T) {
 	}{
 		{"login succeeds and warns", func(log *slog.Logger) error { return runLogin(ctx, f, "prod", log) }, shortLivedMemoryOnly, 1},
 		{"connect logs in once, then refreshes from memory", func(log *slog.Logger) error {
-			c, err := newConnector(f, 0, log)
+			c, err := newConnector(f, []string{"prod"}, log, "")
 			if err != nil {
 				return err
 			}
-			c.LogInMissing(ctx)
+			c.LogIn(ctx)
 			e := c.Env("prod")
 			for range 3 {
 				if _, err := e.Tokens.TokenWithoutLogin(ctx); err != nil {

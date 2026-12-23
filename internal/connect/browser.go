@@ -52,8 +52,8 @@ type browserSource struct {
 	disc      *discovery
 	access    string
 	accessExp time.Time
-	// saved is the refresh token this process last read from or wrote to Store. unsaved is one Store
-	// refused, and then the only copy.
+	// saved is the refresh token Store holds as far as this process knows. unsaved is a newer one that
+	// Store refused, so this is its only copy.
 	saved, unsaved string
 	storeWarned    bool
 	// loggingIn is read without mu: a browser login holds mu for minutes.
@@ -72,15 +72,12 @@ func newBrowserSource(env string, cfg TokenConfig, o Options) (*browserSource, e
 	return &browserSource{env: env, key: KeychainKey(env, cfg), cfg: cfg, details: details.String(), opts: o, log: o.Log.With("env", env)}, nil
 }
 
-// Login runs the browser login now, ignoring any stored refresh token, and keeps its tokens.
+// Login runs the browser login now. It never looks at the stored token, which stays until the new
+// one replaces it.
 func (c *browserSource) Login(ctx context.Context) error {
 	c.mu.Lock()
-	c.access, c.saved, c.unsaved = "", "", ""
-	c.mu.Unlock()
-	// A store that cannot delete cannot keep the new token either; Set's failure is the one warning.
-	_ = c.opts.Store.Delete(c.key)
-	_, err := c.Token(ctx)
-	return err
+	defer c.mu.Unlock()
+	return c.browserLogin(ctx)
 }
 
 // ErrLoginRequired is returned by TokenWithoutLogin when only a browser login could give a token.
@@ -115,59 +112,93 @@ func (c *browserSource) TokenWithoutLogin(ctx context.Context) (string, error) {
 
 // token needs c.mu held.
 func (c *browserSource) token(ctx context.Context, interactive bool) (string, error) {
-	refreshToken := c.unsaved
-	if refreshToken == "" {
-		// Store decides: another process may have logged in again, refreshed or logged out.
-		stored, err := c.opts.Store.Get(c.key)
-		if err == nil || errors.Is(err, keyring.ErrNotFound) {
-			if stored != c.saved {
-				c.access, c.saved = "", stored
-			}
-			refreshToken = stored
+	// A second round follows when another process changed the stored token during a refresh.
+	for range 3 {
+		c.observe()
+		if c.access != "" && time.Until(c.accessExp) > accessMargin {
+			return c.access, nil
 		}
-	}
-	if c.access != "" && time.Until(c.accessExp) > accessMargin {
-		return c.access, nil
-	}
-	if c.disc == nil {
-		d, err := discover(ctx, c.cfg.Issuer)
-		if err != nil {
+		refreshToken := cmp.Or(c.unsaved, c.saved)
+		if refreshToken == "" {
+			break
+		}
+		if err := c.discover(ctx); err != nil {
 			return "", err
 		}
-		c.disc = d
-	}
-	var tok *tokenResponse
-	var err error
-	if refreshToken != "" {
-		if tok, err = c.refresh(ctx, c.disc, refreshToken); err != nil {
-			c.log.Info("refresh failed", "error", err, "browser_login", interactive)
+		tok, err := c.refresh(ctx, c.disc, refreshToken)
+		if errors.Is(err, errInvalidGrant) {
+			c.log.Info("the stored login is no longer valid", "error", err)
+			break
 		}
-	}
-	if tok == nil {
-		if !interactive {
-			return "", fmt.Errorf("%w to %s; run mongoauth login %s", ErrLoginRequired, c.env, c.env)
-		}
-		c.loggingIn.Store(true)
-		tok, err = c.login(ctx, c.disc)
-		c.loggingIn.Store(false)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("the login to %s cannot be refreshed right now: %w", c.env, err)
+		}
+		if !c.observe() {
+			c.keep(tok)
+			return c.access, nil
 		}
 	}
-	c.access = tok.AccessToken
-	c.accessExp = accessExpiry(tok, time.Now())
-	if tok.RefreshToken != "" {
-		if err := c.opts.Store.Set(c.key, tok.RefreshToken); err != nil {
-			c.saved, c.unsaved = "", tok.RefreshToken
-			if !c.storeWarned {
-				c.storeWarned = true
-				c.log.Warn(cmp.Or(c.opts.MemoryOnlyWarning, ConnectMemoryOnly), "error", err)
-			}
-		} else {
-			c.saved, c.unsaved = tok.RefreshToken, ""
-		}
+	if !interactive {
+		return "", fmt.Errorf("%w to %s; run mongoauth login %s", ErrLoginRequired, c.env, c.env)
+	}
+	if err := c.browserLogin(ctx); err != nil {
+		return "", err
 	}
 	return c.access, nil
+}
+
+// observe reads Store, which decides: another process may have logged in again, refreshed or logged
+// out. A change drops this process's tokens. A keychain that cannot be read says nothing.
+func (c *browserSource) observe() (changed bool) {
+	stored, err := c.opts.Store.Get(c.key)
+	if err != nil && !errors.Is(err, keyring.ErrNotFound) || stored == c.saved {
+		return false
+	}
+	c.access, c.saved, c.unsaved = "", stored, ""
+	return true
+}
+
+// keep takes tok over. When saving fails, saved stays what Store held, so that a change there is still seen.
+func (c *browserSource) keep(tok *tokenResponse) {
+	c.access, c.accessExp = tok.AccessToken, accessExpiry(tok, time.Now())
+	if tok.RefreshToken == "" {
+		return
+	}
+	if err := c.opts.Store.Set(c.key, tok.RefreshToken); err != nil {
+		c.unsaved = tok.RefreshToken
+		if !c.storeWarned {
+			c.storeWarned = true
+			c.log.Warn(cmp.Or(c.opts.MemoryOnlyWarning, ConnectMemoryOnly), "error", err)
+		}
+		return
+	}
+	c.saved, c.unsaved = tok.RefreshToken, ""
+}
+
+func (c *browserSource) browserLogin(ctx context.Context) error {
+	if err := c.discover(ctx); err != nil {
+		return err
+	}
+	c.loggingIn.Store(true)
+	defer c.loggingIn.Store(false)
+	tok, err := c.login(ctx, c.disc)
+	if err != nil {
+		return err
+	}
+	c.keep(tok)
+	return nil
+}
+
+func (c *browserSource) discover(ctx context.Context) error {
+	if c.disc != nil {
+		return nil
+	}
+	d, err := discover(ctx, c.cfg.Issuer)
+	if err != nil {
+		return fmt.Errorf("the issuer of %s cannot be reached right now: %w", c.env, err)
+	}
+	c.disc = d
+	return nil
 }
 
 // unknownLifetime is assumed for an access token whose response and claims name no expiry.
