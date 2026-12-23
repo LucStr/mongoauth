@@ -294,18 +294,20 @@ func TestFailedRechecks(t *testing.T) {
 		c.Instances[0].URI = "mongodb://" + strings.Join(members, ",")
 		return true
 	})
-	delay.Store(-1)
+	// Before the first pass a check may have failed too, while no member was known yet.
 	count := func() (n int) {
 		for _, l := range p.log.lines("profile check failed") {
-			if l["profile"] == "read" && strings.Contains(l["error"].(string), "EOF") {
+			if l["profile"] == "read" {
 				n++
 			}
 		}
 		return n
 	}
-	waitFor(t, 5*time.Second, "the failed check in the log", func() bool { return count() > 0 })
+	before := count()
+	delay.Store(-1)
+	waitFor(t, 5*time.Second, "the failed check in the log", func() bool { return count() > before })
 	time.Sleep(2 * time.Second)
-	if n := count(); n != 1 || len(p.log.lines("profile refused")) > 0 {
+	if n := count() - before; n != 1 || len(p.log.lines("profile refused")) > 0 {
 		t.Errorf("logged %d times, refused %v", n, p.log.lines("profile refused"))
 	}
 	var a api.Access

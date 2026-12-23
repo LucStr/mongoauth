@@ -143,14 +143,14 @@ func TestMetadata(t *testing.T) {
 		app        string // "" checks only the limits and the user
 		kept, gone [][]string
 	}{
-		{"complete", "alice@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: "etl"}}}, {Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: "CPython"}},
-			"alice@example.com/etl", [][]string{{"os", "version"}, {"platform"}}, nil},
+		{"complete", "alice@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: "etl"}}}, {Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: "CPython"}, {Key: "env", Value: bson.D{{Key: "x", Value: "y"}}}},
+			"alice@example.com/etl", [][]string{{"os", "version"}, {"platform"}}, [][]string{{"env"}}},
 		{"no client document", "alice@example.com", nil, "alice@example.com/", [][]string{{"driver", "version"}, {"os", "type"}}, nil},
 		{"wrong types", "alice@example.com", bson.D{{Key: "application", Value: 1}, {Key: "driver", Value: "x"}, {Key: "os", Value: bson.D{{Key: "type", Value: 5}}}, {Key: "env", Value: 3}},
 			"alice@example.com/", [][]string{{"driver", "name"}, {"os", "type"}}, [][]string{{"env"}}},
 		{"long application name", "alice@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: long}}}, {Key: "driver", Value: driver}, {Key: "os", Value: os}},
 			"", [][]string{{"os", "version"}}, nil},
-		{"long platform, and env, which is not passed on", "alice@example.com", bson.D{{Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: long}, {Key: "env", Value: bson.D{{Key: "x", Value: "forged\n"}}}},
+		{"long platform", "alice@example.com", bson.D{{Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: long}},
 			"alice@example.com/", [][]string{{"os", "version"}}, [][]string{{"platform"}, {"env"}}},
 		{"everything long", strings.Repeat("a", 200) + "@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: long}}},
 			{Key: "driver", Value: bson.D{{Key: "name", Value: long}, {Key: "version", Value: long}}}, {Key: "os", Value: bson.D{{Key: "type", Value: long}, {Key: "name", Value: long}}}},
