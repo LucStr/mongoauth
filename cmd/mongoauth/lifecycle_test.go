@@ -298,7 +298,8 @@ func stuckClient(t *testing.T, p *proxyUnderTest, profile, tok string) {
 		t.Fatal(err)
 	}
 	for i := range 10 {
-		_, _ = c.Write(opMsg(uint32(i+2), bson.D{{Key: "find", Value: "items"}, {Key: "batchSize", Value: mongotest.Documents}, {Key: "$db", Value: "orders"}}))
+		_, _ = c.Write(opMsg(uint32(i+2), bson.D{{Key: "find", Value: "items"}, {Key: "batchSize", Value: mongotest.Documents},
+			{Key: "$db", Value: "orders"}, {Key: "$readPreference", Value: bson.D{{Key: "mode", Value: "primaryPreferred"}}}}))
 	}
 	time.Sleep(500 * time.Millisecond)
 }
@@ -329,7 +330,10 @@ func TestShutdown(t *testing.T) {
 		t.Errorf("the silent connection is still open: %v", err)
 	}
 	// serve has returned, so every record is written.
-	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool { return d["reason"] == "shutdown" }) {
-		t.Error("no connection was logged as cut by the shutdown")
+	// More than a megabyte sent: the stuck client was served documents, not small refusals.
+	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
+		return d["reason"] == "shutdown" && d["bytes_out"].(float64) > 1<<20
+	}) {
+		t.Error("no connection that was blocked in a write was logged as cut by the shutdown")
 	}
 }

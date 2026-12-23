@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 
-// limiter counts every accepted connection, upgraded ones included, and those without a verified token.
+// limiter counts every accepted connection, upgraded ones included, and those that are not admitted yet.
 type limiter struct {
 	max, maxPreAuth, maxPreAuthPerIP int
 

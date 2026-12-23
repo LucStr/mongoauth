@@ -518,9 +518,15 @@ func TestLogin(t *testing.T) {
 // TestRefreshOutlivesClient: a client that gives up does not lose the token the issuer rotated to.
 func TestRefreshOutlivesClient(t *testing.T) {
 	release := make(chan struct{})
+	var refreshes atomic.Int32
 	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			<-release
+			// As an issuer that rotates: the old token works once.
+			if refreshes.Add(1); r.FormValue("refresh_token") != "old" || refreshes.Load() > 1 {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
 			fmt.Fprint(w, `{"access_token":"access","refresh_token":"rotated","expires_in":3600}`)
 			return
 		}
@@ -537,6 +543,9 @@ func TestRefreshOutlivesClient(t *testing.T) {
 	close(release)
 	if tok, err := c.TokenWithoutLogin(context.Background()); err != nil || tok != "access" || store["k"] != "rotated" {
 		t.Errorf("the next client: %q, %v, stored %q", tok, err, store["k"])
+	}
+	if n := refreshes.Load(); n != 1 {
+		t.Errorf("%d refreshes, want 1", n)
 	}
 }
 
