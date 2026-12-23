@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,39 +79,8 @@ func TestFileSource(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-func TestSplitTarget(t *testing.T) {
-	envs := []string{"prod", "test"}
-	tests := []struct {
-		target, defaultEnv, env, rest, err string
-	}{
-		{"prod/core", "", "prod", "core", ""},
-		{"test/", "", "test", "", ""},
-		{"test/main/core", "", "test", "main/core", ""},
-		{"core", "", "", "", "use <env>/<db>; environments: prod, test"},
-		{"", "", "", "", "use <env>/<db>; environments: prod, test"},
-		{"", "prod", "prod", "", ""},
-		{"core", "prod", "prod", "core", ""},
-		{"test/core", "prod", "test", "core", ""},
-		{"main/core", "prod", "prod", "main/core", ""},
-	}
-	for _, tt := range tests {
-		env, rest, err := SplitTarget(tt.target, tt.defaultEnv, envs)
-		if tt.err != "" {
-			if err == nil || err.Error() != tt.err {
-				t.Errorf("%q on %q: err = %v, want %q", tt.target, tt.defaultEnv, err, tt.err)
-			}
-			continue
-		}
-		if err != nil || env != tt.env || rest != tt.rest {
-			t.Errorf("%q on %q: got %q %q %v, want %q %q", tt.target, tt.defaultEnv, env, rest, err, tt.env, tt.rest)
-		}
-	}
-}
-
 func TestValidate(t *testing.T) {
-	env := func() *EnvConfig {
-		return &EnvConfig{Server: "ch:9440", HTTPServer: "https://ch:8443", Token: TokenConfig{File: "/t"}}
-	}
+	details := []byte(`[{"type":"mongodb"}]`)
 	tests := []struct {
 		name   string
 		mutate func(*File)
@@ -118,24 +88,30 @@ func TestValidate(t *testing.T) {
 	}{
 		{"valid", func(*File) {}, ""},
 		{"no environments", func(f *File) { f.Environments = nil }, "no environments"},
-		{"env name with a slash", func(f *File) { f.Environments["a/b"] = env() }, `environment "a/b": name must be non-empty without '/'`},
-		{"no server", func(f *File) { f.Environments["prod"].Server = "" }, `server "" must be host:port`},
-		{"no httpServer", func(f *File) { f.Environments["prod"].HTTPServer = "" }, `httpServer "" must be an https:// URL`},
-		{"plain http server", func(f *File) { f.Environments["prod"].HTTPServer = "http://ch:8123" }, "must be an https:// URL"},
+		{"env name with a slash", func(f *File) { f.Environments["a/b"] = f.Environments["prod"] }, `environment "a/b": name must be non-empty without '/'`},
+		{"no server", func(f *File) { f.Environments["prod"].Server = "" }, `server "" must be an https:// URL`},
+		{"plain http server", func(f *File) { f.Environments["prod"].Server = "http://m:8443" }, "must be an https:// URL"},
+		{"server with a path", func(f *File) { f.Environments["prod"].Server = "https://m:8443/x" }, "without a path"},
 		{"login and file", func(f *File) { f.Environments["prod"].Token.Login = "browser" }, "token has both login and file"},
-		{"browser login without issuer", func(f *File) { f.Environments["prod"].Token = TokenConfig{Login: "browser"} }, "needs issuer and clientId"},
-		{"authorizationDetails not a list", func(f *File) {
-			f.Environments["prod"].Token = TokenConfig{Login: "browser", Issuer: "https://i", ClientID: "c", AuthorizationDetails: []byte(`{"type":"clickhouse"}`)}
-		}, "authorizationDetails must be a list"},
+		{"browser login without issuer", func(f *File) {
+			f.Environments["prod"].Token = TokenConfig{Login: "browser", AuthorizationDetails: details}
+		}, "needs issuer and clientId"},
+		{"browser login without details", func(f *File) {
+			f.Environments["prod"].Token = TokenConfig{Login: "browser", Issuer: "https://i", ClientID: "c"}
+		}, "needs token.authorizationDetails"},
 		{"no token source", func(f *File) { f.Environments["prod"].Token = TokenConfig{} }, "token needs login: browser or a file"},
-		{"listener without env", func(f *File) { f.Listeners = []Listener{{Listen: "127.0.0.1:9001"}} }, `no environment ""`},
-		{"listener without ports", func(f *File) { f.Listeners = []Listener{{Env: "prod"}} }, "needs listen, listenHTTP or both"},
-		{"bad listenHTTP", func(f *File) { f.ListenHTTP = "8123" }, `listenHTTP "8123" must be host:port`},
-		{"HTTP-only listener", func(f *File) { f.Listeners = []Listener{{ListenHTTP: "127.0.0.1:8124", Env: "prod"}} }, ""},
+		{"listener of an unknown env", func(f *File) { f.Listeners[0].Env = "x" }, `no environment "x"`},
+		{"write listener", func(f *File) { f.Listeners[0].Profile = "write:orders" }, ""},
+		{"listener without a profile", func(f *File) { f.Listeners[0].Profile = "" }, "must be read or write:<database>"},
+		{"every interface", func(f *File) { f.Listeners[0].Listen = "0.0.0.0:27117" }, "must be a loopback host:port"},
+		{"no host", func(f *File) { f.Listeners[0].Listen = ":27117" }, "must be a loopback host:port"},
+		{"another host", func(f *File) { f.Listeners[0].Listen = "example.com:27117" }, "must be a loopback host:port"},
+		{"one address twice", func(f *File) { f.Listeners = append(f.Listeners, f.Listeners[0]) }, "is used twice"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &File{Environments: map[string]*EnvConfig{"prod": env()}}
+			f := &File{Environments: map[string]*EnvConfig{"prod": {Server: "https://m:8443", Token: TokenConfig{File: "/t"}}},
+				Listeners: []Listener{{Listen: "127.0.0.1:27117", Env: "prod", Profile: "read"}}}
 			tt.mutate(f)
 			err := f.Validate()
 			if tt.err == "" && err != nil || tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)) {
@@ -150,15 +126,15 @@ func TestValidate(t *testing.T) {
 	if err := f.Validate(); err != nil {
 		t.Fatalf("example: %v", err)
 	}
-	dir := t.TempDir()
-	for name, content := range map[string]string{"api": "environments: {prod: {server: a:1, httpServer: https://a, api: https://a}}\n", "issuer": "issuer: https://auth\n"} {
-		path := filepath.Join(dir, name+".yaml")
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := LoadFile(path); err == nil || !strings.Contains(err.Error(), "unknown field") {
-			t.Errorf("%s: err = %v, want an unknown field", name, err)
-		}
+	if uri, want := f.Listeners[0].URI(), "mongodb://127.0.0.1:27117/?directConnection=true&maxPoolSize=10&serverSelectionTimeoutMS=5000"; uri != want {
+		t.Errorf("URI %s, want %s", uri, want)
+	}
+	path := filepath.Join(t.TempDir(), "connect.yaml")
+	if err := os.WriteFile(path, []byte("listen: 127.0.0.1:27117\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Errorf("unknown key: %v", err)
 	}
 }
 
@@ -219,6 +195,12 @@ func TestTokenWithoutLogin(t *testing.T) {
 			t.Errorf("%s: token %q, err %v, browser opened %d times", tt.name, tok, err, opened)
 		}
 	}
+	// A login in another process stores a new refresh token; memory still holds the revoked one.
+	c := New(Options{Issuer: issuer.URL, ClientID: "cli", Store: memStore{"k": "good"}, StoreKey: "k"}, slog.New(slog.DiscardHandler))
+	c.refreshed = "revoked"
+	if tok, err := c.TokenWithoutLogin(context.Background()); err != nil || tok == "" {
+		t.Errorf("newer stored login: %q, %v", tok, err)
+	}
 	// A refresh that fails and turns into a browser login while an HTTP request waits for the lock.
 	refreshing := make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +212,7 @@ func TestTokenWithoutLogin(t *testing.T) {
 	}))
 	defer slow.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	c := New(Options{Issuer: slow.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": "revoked"}, StoreKey: "k",
+	c = New(Options{Issuer: slow.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": "revoked"}, StoreKey: "k",
 		OpenBrowser: func(string) error { return nil }}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	done := make(chan struct{})
 	go func() { _, _ = c.Token(ctx); close(done) }()
@@ -245,42 +227,46 @@ func TestTokenWithoutLogin(t *testing.T) {
 }
 
 func TestAddEnv(t *testing.T) {
-	d := &api.Discovery{Native: "ch.example.com:9440", HTTP: "https://ch.example.com:8443", Issuer: "https://auth.example.com/",
-		Audience: "https://ch.example.com", CLIClientID: "cli"}
+	d := api.Discovery{Issuer: "https://auth.example.com/", Audience: "https://mongodb.example.com", CLIClientID: "cli", DetailsType: "mongodb"}
+	const server, details = "https://m.example.com:8443", `[{"actions":["read"],"identifier":"*","locations":["https://mongodb.example.com"],"type":"mongodb"}]`
+	other := Listener{Listen: "127.0.0.1:27117", Env: "test", Profile: "read"}
+	mine := Listener{Listen: "127.0.0.1:4000", Env: "prod", Profile: "read"}
 	tests := []struct {
-		name    string
-		old     *EnvConfig
-		d       api.Discovery
-		o       AddOptions
-		details string
-		err     string
+		name      string
+		old       *EnvConfig
+		listeners []Listener
+		change    func(*api.Discovery)
+		o         AddOptions
+		listen    string
+		err       string
 	}{
-		{"new, read, type defaults to clickhouse", nil, *d, AddOptions{},
-			`[{"actions":["read"],"identifier":"*","locations":["https://ch.example.com"],"type":"clickhouse"}]`, ""},
-		{"write with the server's type", nil, api.Discovery{Native: d.Native, HTTP: d.HTTP, Issuer: d.Issuer, Audience: d.Audience, CLIClientID: "cli", DetailsType: "ch"}, AddOptions{Write: true, CA: "ca.pem"},
-			`[{"actions":["write"],"identifier":"*","locations":["https://ch.example.com"],"type":"ch"}]`, ""},
-		{"no cli client published", nil, api.Discovery{Native: d.Native, HTTP: d.HTTP, Issuer: d.Issuer}, AddOptions{}, "", "no cli_client_id"},
-		{"plain http address published", nil, api.Discovery{Native: d.Native, HTTP: "http://ch.example.com:8443", Issuer: d.Issuer, CLIClientID: "cli"}, AddOptions{}, "", "must be an https:// URL"},
-		{"same issuer replaces", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: d.Issuer}}, *d, AddOptions{},
-			`[{"actions":["read"],"identifier":"*","locations":["https://ch.example.com"],"type":"clickhouse"}]`, ""},
-		{"token file kept", &EnvConfig{Token: TokenConfig{File: "/run/tok"}}, *d, AddOptions{}, "", "reads its token from /run/tok"},
-		{"issuer changed", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: "https://other.example.com/"}}, *d, AddOptions{}, "", "pinned to issuer"},
-		{"issuer changed, forced", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: "https://other.example.com/"}}, *d, AddOptions{Force: true},
-			`[{"actions":["read"],"identifier":"*","locations":["https://ch.example.com"],"type":"clickhouse"}]`, ""},
+		{"the first port that is free", nil, []Listener{other}, nil, AddOptions{CA: "ca.pem"}, "127.0.0.1:27118", ""},
+		{"a chosen address", nil, []Listener{other}, nil, AddOptions{Listen: "127.0.0.1:5000"}, "127.0.0.1:5000", ""},
+		{"a taken address", nil, []Listener{other}, nil, AddOptions{Listen: other.Listen}, "", "is used twice"},
+		{"an open address", nil, nil, nil, AddOptions{Listen: "0.0.0.0:5000"}, "", "loopback"},
+		{"same issuer keeps its address", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: d.Issuer}}, []Listener{other, mine}, nil, AddOptions{}, mine.Listen, ""},
+		{"no cli client published", nil, nil, func(d *api.Discovery) { d.CLIClientID = "" }, AddOptions{}, "", "no cli_client_id"},
+		{"token file kept", &EnvConfig{Token: TokenConfig{File: "/run/tok"}}, nil, nil, AddOptions{}, "", "reads its token from /run/tok"},
+		{"issuer changed", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: "https://other.example.com/"}}, nil, nil, AddOptions{}, "", "pinned to issuer"},
+		{"issuer changed, forced", &EnvConfig{Token: TokenConfig{Login: "browser", Issuer: "https://other.example.com/"}}, nil, nil, AddOptions{Force: true}, "127.0.0.1:27117", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &File{Listeners: []Listener{{Listen: "127.0.0.1:9001", Env: "prod"}}}
+			f := &File{Listeners: tt.listeners, Environments: map[string]*EnvConfig{"test": {Server: server, Token: TokenConfig{File: "/t"}}}}
 			if tt.old != nil {
-				f.Environments = map[string]*EnvConfig{"prod": tt.old}
+				f.Environments["prod"] = tt.old
 			}
-			err := AddEnv(f, "prod", &tt.d, tt.o)
+			d := d
+			if tt.change != nil {
+				tt.change(&d)
+			}
+			err := AddEnv(f, "prod", server, &d, tt.o)
 			if tt.err != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.err) {
 					t.Fatalf("err %v, want %q", err, tt.err)
 				}
-				if f.Environments["prod"] != tt.old {
-					t.Fatal("a refused add changed the environment")
+				if f.Environments["prod"] != tt.old || len(f.Listeners) != len(tt.listeners) {
+					t.Fatal("a refused add changed the file")
 				}
 				return
 			}
@@ -298,21 +284,18 @@ func TestAddEnv(t *testing.T) {
 			if err := got.Validate(); err != nil {
 				t.Fatal(err)
 			}
-			e := got.Environments["prod"]
-			want := EnvConfig{Server: tt.d.Native, HTTPServer: tt.d.HTTP, ServerCA: tt.o.CA,
-				Token: TokenConfig{Login: "browser", Issuer: tt.d.Issuer, ClientID: "cli", Resource: tt.d.Audience}}
-			if string(e.Token.AuthorizationDetails) != tt.details {
-				t.Errorf("details %s, want %s", e.Token.AuthorizationDetails, tt.details)
+			want := EnvConfig{Server: server, ServerCA: tt.o.CA, Token: TokenConfig{Login: "browser", Issuer: d.Issuer, ClientID: "cli", Resource: d.Audience, AuthorizationDetails: []byte(details)}}
+			if !reflect.DeepEqual(*got.Environments["prod"], want) {
+				t.Errorf("got %+v, want %+v", *got.Environments["prod"], want)
 			}
-			e.Token.AuthorizationDetails = nil
-			if !reflect.DeepEqual(*e, want) || len(got.Listeners) != 1 {
-				t.Errorf("got %+v listeners %v, want %+v", *e, got.Listeners, want)
+			if !slices.Contains(got.Listeners, Listener{Listen: tt.listen, Env: "prod", Profile: "read"}) {
+				t.Errorf("listeners %v, want one on %s", got.Listeners, tt.listen)
 			}
 			if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
 				t.Errorf("mode %v", st.Mode())
 			}
 			got.RemoveEnv("prod")
-			if len(got.Environments) != 0 || len(got.Listeners) != 0 {
+			if len(got.Environments) != 1 || slices.ContainsFunc(got.Listeners, func(l Listener) bool { return l.Env == "prod" }) {
 				t.Errorf("after remove: %+v", got)
 			}
 		})

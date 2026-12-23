@@ -43,6 +43,9 @@ func (p *proxyUnderTest) profiles(t *testing.T) string {
 // the grace it serves without that profile and opens it once the login is right, and it never turns
 // ready while no profile works.
 func TestReadiness(t *testing.T) {
+	if shared == nil {
+		t.Skip("needs Docker; skipped with -short")
+	}
 	ctx := testContext(t)
 	admin := func(t *testing.T, cmds ...bson.D) {
 		t.Helper()

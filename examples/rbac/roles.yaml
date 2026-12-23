@@ -1,0 +1,17 @@
+# rows are authorization_details rows. mongoauth can enforce read or write on "*" and write on
+# "<db>/*"; anything finer is refused. There are no built-in roles.
+apiVersion: mongoauth.dev/v1alpha1
+kind: MongoRole
+metadata:
+  name: read-everything
+spec:
+  rows:
+    - {identifier: "*", actions: [read]}
+---
+apiVersion: mongoauth.dev/v1alpha1
+kind: MongoRole
+metadata:
+  name: orders-write
+spec:
+  rows:
+    - {identifier: orders/*, actions: [write]}
