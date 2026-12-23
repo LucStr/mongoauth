@@ -1,0 +1,274 @@
+// Package topology decides which member serves reads and which serves writes, and cuts the
+// connections of a member that stops doing so.
+package topology
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"log/slog"
+	"maps"
+	"net"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type Role int
+
+const (
+	// Other is any state that serves neither: starting up, recovering, an arbiter, not a member.
+	Other Role = iota
+	Primary
+	Secondary
+)
+
+func (r Role) String() string { return [...]string{"other", "primary", "secondary"}[r] }
+
+// Observation is one member's answer to a poll.
+type Observation struct {
+	Role      Role
+	LastWrite time.Time
+	// ElectionID orders primaries: after a partition the older one still calls itself primary for a while.
+	ElectionID string
+}
+
+type Options struct {
+	Resolve  func(ctx context.Context) ([]string, error)
+	Poll     func(ctx context.Context, addr string) (Observation, error)
+	Interval time.Duration
+	// Timeout bounds each poll, and each lookup of the member list.
+	Timeout time.Duration
+	MaxLag  time.Duration
+	Log     *slog.Logger
+}
+
+// maxBad consecutive bad polls move the read pin.
+const maxBad = 3
+
+// Topology holds the current primary, the one pinned secondary and the connections to both.
+type Topology struct {
+	o Options
+
+	mu       sync.Mutex
+	members  []string
+	bad      map[string]int
+	role     map[string]Role
+	selected map[Role]string
+	links    map[*link]bool
+}
+
+type link struct {
+	role Role
+	cut  func(reason string)
+}
+
+func New(o Options) *Topology {
+	return &Topology{o: o, bad: map[string]int{}, role: map[string]Role{}, selected: map[Role]string{}, links: map[*link]bool{}}
+}
+
+// Run polls every Interval until ctx ends.
+func (t *Topology) Run(ctx context.Context) {
+	tick := time.NewTicker(t.o.Interval)
+	defer tick.Stop()
+	t.resolve(ctx)
+	for {
+		t.round(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// round polls the known members while the list for the next round is looked up, so a slow lookup
+// never delays noticing a role change.
+func (t *Topology) round(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Go(func() { t.resolve(ctx) })
+	t.mu.Lock()
+	members := t.members
+	t.mu.Unlock()
+	var mu sync.Mutex
+	seen := map[string]Observation{}
+	for _, addr := range members {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(ctx, t.o.Timeout)
+			defer cancel()
+			o, err := t.o.Poll(ctx, addr)
+			if err != nil {
+				if ctx.Err() != context.Canceled {
+					t.o.Log.Debug("poll failed", "node", addr, "error", err)
+				}
+				return
+			}
+			mu.Lock()
+			seen[addr] = o
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if ctx.Err() == nil {
+		t.apply(members, seen)
+	}
+}
+
+// resolve keeps the last list when the lookup fails.
+func (t *Topology) resolve(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, t.o.Timeout)
+	defer cancel()
+	members, err := t.o.Resolve(ctx)
+	if err != nil {
+		t.o.Log.Warn("member list not refreshed", "error", err)
+		return
+	}
+	members = slices.Clone(members)
+	slices.SortFunc(members, compareAddr)
+	t.mu.Lock()
+	t.members = slices.Compact(members)
+	t.mu.Unlock()
+}
+
+// compareAddr orders by host, then by port as a number: members may share one host.
+func compareAddr(a, b string) int {
+	ah, ap, _ := net.SplitHostPort(a)
+	bh, bp, _ := net.SplitHostPort(b)
+	an, _ := strconv.Atoi(ap)
+	bn, _ := strconv.Atoi(bp)
+	return cmp.Or(cmp.Compare(ah, bh), cmp.Compare(an, bn))
+}
+
+// apply takes one round's answers; a member that is missing from seen did not answer.
+func (t *Topology) apply(members []string, seen map[string]Observation) {
+	t.mu.Lock()
+	var cuts []func()
+	defer func() {
+		t.mu.Unlock()
+		for _, cut := range cuts {
+			cut()
+		}
+	}()
+	// Lag is measured against the newest member, never this machine's clock.
+	var newest time.Time
+	for _, o := range seen {
+		if o.LastWrite.After(newest) {
+			newest = o.LastWrite
+		}
+	}
+	readable := func(addr string) bool {
+		o, ok := seen[addr]
+		return ok && o.Role == Secondary && !o.LastWrite.IsZero() && newest.Sub(o.LastWrite) < t.o.MaxLag
+	}
+	// The selected members are judged even after they left the list.
+	known := map[string]bool{t.selected[Primary]: true, t.selected[Secondary]: true}
+	delete(known, "")
+	for _, addr := range members {
+		known[addr] = true
+	}
+	maps.DeleteFunc(t.bad, func(addr string, _ int) bool { return !known[addr] })
+	maps.DeleteFunc(t.role, func(addr string, _ Role) bool { return !known[addr] })
+	for addr := range known {
+		if o, ok := seen[addr]; ok {
+			if old, before := t.role[addr]; !before || old != o.Role {
+				t.o.Log.Info("node role", "node", addr, "role", o.Role.String())
+			}
+			t.role[addr] = o.Role
+		}
+		if readable(addr) {
+			t.bad[addr] = 0
+		} else {
+			t.bad[addr]++
+		}
+	}
+
+	primary := t.selected[Primary]
+	if o, ok := seen[primary]; ok && o.Role != Primary {
+		cuts = append(cuts, t.move(Primary, "", "node is no longer primary")...)
+		primary = ""
+	}
+	for _, addr := range members {
+		if o, ok := seen[addr]; ok && o.Role == Primary && addr != primary && (seen[primary].Role != Primary || o.ElectionID > seen[primary].ElectionID) {
+			primary = addr
+		}
+	}
+	if primary != t.selected[Primary] {
+		cuts = append(cuts, t.move(Primary, primary, "another node became primary")...)
+	}
+
+	pin := t.selected[Secondary]
+	o, answered := seen[pin]
+	reason := ""
+	switch {
+	case pin == "":
+		reason = "no node was selected"
+	case answered && o.Role != Secondary:
+		reason = "node is no longer secondary"
+	case t.bad[pin] >= maxBad:
+		reason = "node is lagging or not answering"
+	}
+	if reason != "" {
+		next := ""
+		if i := slices.IndexFunc(members, readable); i >= 0 {
+			next = members[i]
+		}
+		cuts = append(cuts, t.move(Secondary, next, reason)...)
+	}
+}
+
+// move selects addr for role and takes every connection to the old member out of the active set;
+// the caller runs the returned cuts without t.mu.
+func (t *Topology) move(role Role, addr, reason string) (cuts []func()) {
+	old := t.selected[role]
+	if old == addr {
+		return nil
+	}
+	t.selected[role] = addr
+	for l := range t.links {
+		if l.role == role {
+			delete(t.links, l)
+			cuts = append(cuts, func() { l.cut(reason) })
+		}
+	}
+	t.o.Log.Info("node selected", "for", role.String(), "node", addr, "previous", old, "reason", reason, "connections_cut", len(cuts))
+	return cuts
+}
+
+// Reasons a connection cannot be made now; their text is shown to the client.
+var (
+	ErrNoPrimary   = errors.New("no primary is known; try again in a few seconds")
+	ErrNoSecondary = errors.New("no healthy secondary to read from; try again in a few seconds")
+	// ErrMoved means the member was replaced while the connection was being made.
+	ErrMoved = errors.New("the node changed while connecting; try again")
+)
+
+// Select is the member that serves role now, Primary or Secondary.
+func (t *Topology) Select(role Role) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if addr := t.selected[role]; addr != "" {
+		return addr, nil
+	}
+	if role == Primary {
+		return "", ErrNoPrimary
+	}
+	return "", ErrNoSecondary
+}
+
+// Join adds a connection to addr to the active set if addr still serves role. cut is called at most
+// once, when that ends; it must not block. leave takes the connection out.
+func (t *Topology) Join(role Role, addr string, cut func(reason string)) (leave func(), err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.selected[role] != addr {
+		return nil, ErrMoved
+	}
+	l := &link{role: role, cut: cut}
+	t.links[l] = true
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.links, l)
+	}, nil
+}
