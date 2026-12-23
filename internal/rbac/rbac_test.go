@@ -62,6 +62,7 @@ func TestLint(t *testing.T) {
 		{"an alias for an action", header + "kind: MongoRole\nmetadata: {name: &write read}\nspec: {rows: [{identifier: '*', actions: [*write]}]}\n", nil, []string{"actions must be plain strings", "* []: " + cannot}},
 		{"an alias for a key", header + "kind: MongoRole\nmetadata: {name: &rows x}\nspec: {*rows : []}\n", nil, []string{"spec has a key that is not a plain string", "spec.rows is required"}},
 		{"an action that is no string", role("x", "{identifier: '*', actions: [read, 1]}"), nil, []string{"actions must be plain strings"}},
+		{"a name that is no string", header + "kind: MongoRole\nmetadata: {name: true}\nspec: {rows: []}\n", nil, []string{"metadata.name must be a non-empty string"}},
 		{"empty file", "# nothing\n---\n", nil, []string{"a.yaml:1: file has no MongoRole or MongoRoleBinding"}},
 		{"broken YAML", header + "kind: MongoRole\nmetadata: {name: x\n", nil, []string{"a.yaml:2: yaml: line 2:"}},
 	}

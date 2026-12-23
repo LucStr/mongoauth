@@ -43,7 +43,7 @@ func TestService(t *testing.T) {
 	previous := runCommand
 	defer func() { runCommand = previous }()
 	tests := []struct {
-		goos, action, fails string // fails is the verb that returns an error
+		goos, action, fails string // fails is the verb that returns an error; missing: print finds no agent
 		installed           bool
 		want                string // the verbs run, in order
 		ok, file            bool   // file: the definition exists afterwards
@@ -54,7 +54,9 @@ func TestService(t *testing.T) {
 		{"linux", "uninstall", "disable", true, "disable", false, true},
 		{"linux", "uninstall", "", false, "", true, false},
 		{"darwin", "install", "", true, "print bootout bootstrap", true, true},
-		{"darwin", "install", "print", false, "print bootstrap", true, true},
+		{"darwin", "install", "missing", false, "print bootstrap", true, true},
+		{"darwin", "uninstall", "missing", true, "print", true, false},
+		{"darwin", "uninstall", "print", true, "print", false, true},
 		{"darwin", "uninstall", "", true, "print bootout", true, false},
 		{"darwin", "uninstall", "bootout", true, "print bootout", false, true},
 		{"windows", "install", "", false, "", false, false},
@@ -75,6 +77,9 @@ func TestService(t *testing.T) {
 			verb := strings.TrimSpace(strings.Join(args[:min(2, len(args))], " "))
 			verb = strings.Fields(strings.TrimPrefix(verb, "--user "))[0]
 			verbs = append(verbs, verb)
+			if verb == "print" && tt.fails == "missing" {
+				return errors.New(`exit status 113: Could not find service "x" in domain for user gui: 501`)
+			}
 			if verb == tt.fails {
 				return errors.New("failed")
 			}

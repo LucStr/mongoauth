@@ -232,13 +232,11 @@ func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end exp
 		out, _ = io.Copy(client, up)
 		done <- "upstream closed"
 	}()
-	timer := time.NewTimer(time.Until(end.at))
-	defer timer.Stop()
 	pending := 2
 	select {
 	case reason = <-done:
 		pending--
-		// A cut and the sockets' own deadline end the copies too.
+		// A cut and the cutoff, which is the sockets' deadline, end the copies too.
 		select {
 		case reason = <-cuts:
 		default:
@@ -246,8 +244,6 @@ func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end exp
 				reason = end.reason
 			}
 		}
-	case <-timer.C:
-		reason = end.reason
 	case reason = <-cuts:
 	case <-s.ctx.Done():
 		reason = "shutdown"

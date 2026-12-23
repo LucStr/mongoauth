@@ -42,27 +42,42 @@ type Message struct {
 	opcode int32
 }
 
+// ReadFrame reads one whole message of any kind of at most max bytes; with ErrTooLarge it returns the
+// header alone.
+func ReadFrame(r io.Reader, max int) ([]byte, error) {
+	b := make([]byte, headerLen)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return nil, err
+	}
+	n := int64(int32(binary.LittleEndian.Uint32(b)))
+	switch {
+	case n < headerLen:
+		return nil, ErrMalformed
+	case n > int64(max):
+		return b, ErrTooLarge
+	}
+	b = append(b, make([]byte, n-headerLen)...)
+	if _, err := io.ReadFull(r, b[headerLen:]); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // ReadMessage reads one OP_MSG or OP_QUERY command of at most max bytes. When only the body is bad
 // it returns the message without Doc next to the error, so the caller can still answer it.
 func ReadMessage(r io.Reader, max int) (*Message, error) {
-	var h [headerLen]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
+	b, err := ReadFrame(r, max)
+	if b == nil {
 		return nil, err
 	}
-	n := int64(int32(binary.LittleEndian.Uint32(h[0:])))
-	m := &Message{RequestID: int32(binary.LittleEndian.Uint32(h[4:])), opcode: int32(binary.LittleEndian.Uint32(h[12:]))}
-	if m.opcode != opMsg && m.opcode != opQuery || n < headerLen {
+	m := &Message{RequestID: int32(binary.LittleEndian.Uint32(b[4:])), opcode: int32(binary.LittleEndian.Uint32(b[12:]))}
+	if m.opcode != opMsg && m.opcode != opQuery {
 		return nil, ErrMalformed
 	}
-	if n > int64(max) {
-		return m, ErrTooLarge
+	if err != nil {
+		return m, err
 	}
-	m.Raw = make([]byte, n)
-	copy(m.Raw, h[:])
-	if _, err := io.ReadFull(r, m.Raw[headerLen:]); err != nil {
-		return nil, err
-	}
-	var err error
+	m.Raw = b
 	if m.opcode == opMsg {
 		m.Doc, err = msgBody(m.Raw[headerLen:])
 	} else {
@@ -229,10 +244,10 @@ func (e *CommandError) Error() string {
 	return fmt.Sprintf("%s failed with MongoDB error code %d", e.Command, e.Code)
 }
 
-// Denied reports whether MongoDB refused the login or the right to run the command. Atlas has a code
-// of its own, 8000, for a failed login; 334 is a user without a SCRAM-SHA-256 password.
+// Denied reports whether MongoDB refused the login or the right to run the command; 334 is a user
+// without a SCRAM-SHA-256 password.
 func (e *CommandError) Denied() bool {
-	return e.Code == Unauthorized.Code || e.Code == AuthenticationFailed.Code || e.Code == 334 || e.Code == 8000
+	return e.Code == Unauthorized.Code || e.Code == AuthenticationFailed.Code || e.Code == 334
 }
 
 // maxReply bounds an answer to one of mongoauth's own commands.

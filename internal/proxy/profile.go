@@ -94,7 +94,7 @@ func (s *Server) open(ctx context.Context, p *profile, hello bson.D) (*upstreamC
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Limits.UpstreamTimeout))
+	ctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
 	defer cancel()
 	conn, err := upstream.Dial(ctx, node, s.upTLS)
 	if err != nil {
@@ -140,6 +140,9 @@ func (s *Server) check(ctx context.Context, p *profile) error {
 }
 
 const (
+	// upstreamTimeout bounds dialing a member and logging in, below the connector's budget of 4 s, so
+	// that the client reads serve's reason.
+	upstreamTimeout = 3 * time.Second
 	// failuresToRefuse consecutive failed checks close a profile that worked.
 	failuresToRefuse = 3
 	// retryGrowth caps the wait between failing checks at this many times checkRetry.

@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -72,8 +73,7 @@ func envCmd(args []string) error {
 		if err := f.Save(cfgPath); err != nil {
 			return err
 		}
-		forgetLogin(pos[0], t)
-		return nil
+		return forgetLogin(pos[0], t)
 	default:
 		return fmt.Errorf("%s", envUsage)
 	}
@@ -96,27 +96,29 @@ func envAdd(f *connect.File, cfgPath, name, host string, o connect.AddOptions, l
 		return err
 	}
 	// The stored refresh token keeps its old grant, so a replaced environment must log in afresh.
+	var forgetErr error
 	if old != nil {
-		forgetLogin(name, old.Token)
+		forgetErr = forgetLogin(name, old.Token)
 	}
 	fmt.Printf("environment %s → %s, issuer %s, written to %s\n", name, server, d.Issuer, cfgPath)
 	if !login {
-		return nil
+		return forgetErr
 	}
 	f, err = loadConnect(cfgPath)
 	if err != nil {
 		return err
 	}
-	return runLogin(context.Background(), f, name, newLog())
+	return errors.Join(forgetErr, runLogin(context.Background(), f, name, newLog()))
 }
 
-func forgetLogin(name string, t connect.TokenConfig) {
+func forgetLogin(name string, t connect.TokenConfig) error {
 	if t.Login == "" {
-		return
+		return nil
 	}
 	if err := keychain.Delete(connect.KeychainKey(name, t)); err != nil {
-		newLog().Debug("no stored login to forget", "env", name, "error", err)
+		return fmt.Errorf("connect.yaml is updated, but the old login of %s may still be in the keychain and stays valid: %w", name, err)
 	}
+	return nil
 }
 
 // parseInterspersed lets flags follow positional arguments, as in `env add prod host --force`.

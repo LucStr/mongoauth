@@ -95,11 +95,11 @@ func TestServeEnds(t *testing.T) {
 		}
 		up := <-upstream
 		defer up.Close()
-		// The first answer ends the setup; until then the connection has a deadline.
-		if _, err := up.Write([]byte("x")); err != nil {
+		// The first whole answer ends the setup; until then the connection has a deadline.
+		if _, err := up.Write(hello(t)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.ReadFull(client, make([]byte, 1)); err != nil {
+		if _, err := wire.ReadFrame(client, 1<<16); err != nil {
 			t.Fatal(err)
 		}
 		if cancelled {
@@ -137,8 +137,9 @@ func TestSilentServer(t *testing.T) {
 	}
 	for name, tt := range map[string]struct {
 		upgrade bool
+		reply   int // bytes of the first answer before the stall
 		want    string
-	}{"no answer": {false, "cannot reach"}, "after 101": {true, "did not answer the login"}} {
+	}{"no answer": {false, 0, "cannot reach"}, "after 101": {true, 0, "did not answer the login"}, "within the answer": {true, 20, "did not answer the login"}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			release := make(chan struct{})
@@ -151,6 +152,7 @@ func TestSilentServer(t *testing.T) {
 					}
 					defer conn.Close()
 					_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mongodb\r\n\r\n")
+					_, _ = conn.Write(hello(t)[:tt.reply])
 				}
 				<-release
 			})

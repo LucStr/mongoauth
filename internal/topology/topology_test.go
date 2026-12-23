@@ -87,7 +87,7 @@ func TestSelection(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			top := New(Options{MaxLag: time.Minute, Log: slog.New(slog.DiscardHandler)})
+			top := New(Options{Log: slog.New(slog.DiscardHandler)})
 			cut, open := map[Role]string{}, map[Role]bool{}
 			for i, r := range tt.rounds {
 				// One connection per role stays open from round to round until it is cut.
@@ -123,7 +123,7 @@ func TestSelection(t *testing.T) {
 // TestJoin: a connection made to a member that was replaced meanwhile is refused, and one that left
 // is not cut.
 func TestJoin(t *testing.T) {
-	top := New(Options{MaxLag: time.Minute, Log: slog.New(slog.DiscardHandler)})
+	top := New(Options{Log: slog.New(slog.DiscardHandler)})
 	if _, err := top.Select(Secondary); !errors.Is(err, ErrNoSecondary) {
 		t.Errorf("before the first round: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestJoin(t *testing.T) {
 func TestRun(t *testing.T) {
 	lookups := make(chan int, 100)
 	n := 0
-	top := New(Options{Interval: 5 * time.Millisecond, Timeout: 20 * time.Millisecond, MaxLag: time.Minute, Log: slog.New(slog.DiscardHandler),
+	top := New(Options{Interval: 5 * time.Millisecond, Timeout: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler),
 		Retain: func([]string) {},
 		Resolve: func(context.Context) ([]string, error) {
 			n++

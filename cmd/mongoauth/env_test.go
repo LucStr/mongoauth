@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -77,6 +78,28 @@ func TestEnvCommands(t *testing.T) {
 				t.Errorf("%v: %+v", s.args, e)
 			}
 		}
+	}
+}
+
+type undeletable struct{ memStore }
+
+func (undeletable) Delete(string) error { return errors.New("keychain locked") }
+
+// TestForgetLoginFails: removing an environment whose login cannot be deleted says that it remains.
+func TestForgetLoginFails(t *testing.T) {
+	previous := keychain
+	defer func() { keychain = previous }()
+	keychain = undeletable{memStore{}}
+	cfg := filepath.Join(t.TempDir(), "connect.yaml")
+	f := &connect.File{Environments: map[string]*connect.EnvConfig{"prod": {Server: "https://m:8443", Token: connect.TokenConfig{Login: "browser", Issuer: "https://i", ClientID: "c"}}}}
+	if err := f.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := envCmd([]string{"remove", "prod", "--config", cfg}); err == nil || !strings.Contains(err.Error(), "may still be in the keychain") {
+		t.Errorf("err %v", err)
+	}
+	if f, err := connect.LoadFile(cfg); err != nil || len(f.Environments) != 0 {
+		t.Errorf("the environment is still there: %v", err)
 	}
 }
 

@@ -74,15 +74,13 @@ type Limits struct {
 	MaxConnectionsPerUser int      `json:"maxConnectionsPerUser"`
 	// MaxConnections caps open connections on the HTTPS port, upgraded ones included.
 	MaxConnections int `json:"maxConnections"`
-	// MaxPreAuthConnections caps connections that have not yet sent a verified token;
+	// MaxPreAuthConnections caps connections that are not admitted yet;
 	// MaxPreAuthConnectionsPerIP does so per source address, 0 is off.
 	MaxPreAuthConnections      int      `json:"maxPreAuthConnections"`
 	MaxPreAuthConnectionsPerIP int      `json:"maxPreAuthConnectionsPerIP"`
 	HandshakeTimeout           Duration `json:"handshakeTimeout"`
 	// PreAuthMaxBytes caps the request headers, and separately the client's first MongoDB message.
 	PreAuthMaxBytes int `json:"preAuthMaxBytes"`
-	// UpstreamTimeout bounds dialing a member and logging in to it.
-	UpstreamTimeout Duration `json:"upstreamTimeout"`
 }
 
 type Instance struct {
@@ -161,7 +159,6 @@ func (c *Config) ApplyDefaults() {
 	setDefault(&l.MaxPreAuthConnections, 512)
 	setDefault(&l.HandshakeTimeout, Duration(10*time.Second))
 	setDefault(&l.PreAuthMaxBytes, 64<<10)
-	setDefault(&l.UpstreamTimeout, Duration(15*time.Second))
 }
 
 func (c *Config) Validate() error {
@@ -197,8 +194,7 @@ func (c *Config) Validate() error {
 	for _, d := range []struct {
 		name string
 		v    Duration
-	}{{"rbac.reloadInterval", c.RBAC.ReloadInterval}, {"limits.maxConnectionAge", l.MaxConnectionAge}, {"limits.handshakeTimeout", l.HandshakeTimeout},
-		{"limits.upstreamTimeout", l.UpstreamTimeout}} {
+	}{{"rbac.reloadInterval", c.RBAC.ReloadInterval}, {"limits.maxConnectionAge", l.MaxConnectionAge}, {"limits.handshakeTimeout", l.HandshakeTimeout}} {
 		if d.v <= 0 {
 			add("%s must be positive", d.name)
 		}

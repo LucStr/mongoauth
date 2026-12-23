@@ -110,18 +110,22 @@ func Start(dir string) (*Env, func(), error) {
 	members := make([]testcontainers.Container, 3)
 	errs := make([]error, 3)
 	var wg sync.WaitGroup
-	for i := range members {
+	ports := make([]string, 3)
+	for i := range ports {
 		port, err := FreePort()
 		if err != nil {
 			return nil, stop, err
 		}
-		e.Members = append(e.Members, "localhost:"+strconv.Itoa(port))
+		ports[i] = strconv.Itoa(port)
+		e.Members = append(e.Members, "localhost:"+ports[i])
+	}
+	for i, port := range ports {
 		wg.Go(func() {
 			members[i], errs[i] = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{Started: true, ContainerRequest: testcontainers.ContainerRequest{
 				Image: Image(),
 				// The image's entrypoint changes user, which could then not read the key file.
 				Entrypoint: []string{"mongod"},
-				Cmd: []string{"--replSet", "rs0", "--port", strconv.Itoa(port), "--bind_ip", "127.0.0.1", "--keyFile", "/keyfile", "--tlsMode", "requireTLS",
+				Cmd: []string{"--replSet", "rs0", "--port", port, "--bind_ip", "127.0.0.1", "--keyFile", "/keyfile", "--tlsMode", "requireTLS",
 					"--tlsCertificateKeyFile", "/server.pem", "--tlsCAFile", "/server.pem", "--tlsAllowConnectionsWithoutCertificates",
 					"--wiredTigerCacheSizeGB", "0.25", "--networkMessageCompressors", "zlib,snappy,zstd"},
 				User: "root",

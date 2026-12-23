@@ -24,7 +24,6 @@ Every key with its default: [`examples/config.yaml`](../examples/config.yaml).
 | `limits.maxConnections` | `1024` | open connections in total, upgraded ones included; one more is closed at once |
 | `limits.maxPreAuthConnections` / `maxPreAuthConnectionsPerIP` | `512` / `0` (off) | connections that are not admitted yet; keep the second off behind a load balancer that rewrites source addresses |
 | `limits.handshakeTimeout` / `preAuthMaxBytes` | `10s` / `65536` | TLS plus request, the answer, and again the client's first message |
-| `limits.upstreamTimeout` | `15s` | dialing a member and logging in |
 | `instances` | required, exactly one | |
 | `instances[].name` | required | a label |
 | `instances[].uri` | required | `mongodb+srv://<host>` or `mongodb://<host:port>,…` naming every member; no login, database or options. TLS is always on and verified |
@@ -93,7 +92,7 @@ After the upgrade, and always through the connector, a refusal answers the clien
 
 ## Readiness and profile checks
 
-`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after 2 minutes when at least one profile's has. The process then stays ready. A profile that is still closed is refused with 503. While it is not, the answer names what is missing. `GET /healthz` answers while the process runs.
+`GET /readyz` on the health port turns 200 once signing keys, rules and every profile's check have passed, or after 2 minutes when at least one profile's has. The process then stays ready. A profile that is still closed is refused with 503. Until it is ready, the answer names what is missing. `GET /healthz` answers while the process runs.
 
 A check logs in as the profile's user and compares `connectionStatus`: for `read` exactly the built-in `read` role on each served database and no other role; for `write:<db>` exactly `find`, `insert`, `update`, `remove`, `listCollections` and `listIndexes` on that database. It repeats every 10 minutes. After three rejections in a row an open profile closes and its connections are cut; the first pass opens it again. Only a refused login, a missing right or a mismatch counts; a member that cannot be reached or is changing role is retried.
 
@@ -113,7 +112,7 @@ On SIGTERM or SIGINT serve stops accepting, gives plain requests 5 s and cuts ev
 
 ## Connect config
 
-`mongoauth connect` reads `--config`, else `$MONGOAUTH_CONFIG`, else `<user config dir>/mongoauth/connect.yaml`; example: [`examples/connect.yaml`](../examples/connect.yaml).
+`mongoauth connect` reads `--config`, else `$MONGOAUTH_CONFIG`, else `<user config dir>/mongoauth/connect.yaml`; example: [`examples/connect.yaml`](../examples/connect.yaml). A launcher that keeps the file elsewhere, such as `/etc/mongoauth/connect.yaml`, sets `$MONGOAUTH_CONFIG` itself; neither the binary nor the image has such a default.
 
 - `environments.<env>.server`: serve's `https://` URL; `serverCA`: a PEM file to trust instead of the system roots, also at the top level.
 - `environments.<env>.token`: `login: browser` with `issuer`, `clientId`, `resource`, `authorizationDetails` and optionally `scope`; or `file` with `field` (the JSON field; without it the file is the raw token) and `statusFile`, whose text explains a missing or expired token to the client.

@@ -4,7 +4,7 @@ A token source is either `login: browser` (PKCE, refresh token in the OS keychai
 
 A client's connection never starts a browser login. MongoDB drivers retry in the background, every few hundred milliseconds and long after the program gave up, and each retry would open another window. The connector logs in once when it starts, the commands a person runs (`mongoauth login`, `mongoauth ls`) do it when needed, and until then clients read "not logged in to <env>; run mongoauth login <env>".
 
-The keychain decides which login a running connector uses. `ls`, `login` and `logout` run in processes of their own and refresh tokens rotate, so a copy in memory is soon the wrong one. Memory counts only while the keychain refuses to save, and a change in the keychain ends that too.
+The keychain decides which login a running connector uses. `ls`, `login` and `logout` run in processes of their own and refresh tokens rotate, so a copy in memory is soon the wrong one. Memory counts only while the keychain refuses to save, and a change in the keychain ends that too. There is no lock between processes, so two that save within the same instant can still lose one login, and the person logs in again.
 
 Only the issuer's `invalid_grant` asks for a new login. Any other failure to refresh passes by itself, so it opens no browser and leaves the stored token alone.
 

@@ -165,7 +165,7 @@ func (p *parser) str(m map[string]*yaml.Node, key, path string, parent *yaml.Nod
 		p.errorf(parent, "%s.%s is required", path, key)
 		return ""
 	}
-	if v.Kind != yaml.ScalarNode || v.Value == "" {
+	if !plain(v) || v.Value == "" {
 		p.errorf(v, "%s.%s must be a non-empty string", path, key)
 		return ""
 	}

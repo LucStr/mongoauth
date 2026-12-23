@@ -51,8 +51,11 @@ func service(goos, action, exe, cfg, home string) error {
 	unit := filepath.Join(home, ".config", "systemd", "user", unitName)
 	// launchctl cannot stop an agent that is not loaded, which is no failure.
 	bootout := func() error {
-		if runCommand("launchctl", "print", domain+"/"+serviceLabel) != nil {
-			return nil
+		if err := runCommand("launchctl", "print", domain+"/"+serviceLabel); err != nil {
+			if strings.Contains(err.Error(), "Could not find service") {
+				return nil
+			}
+			return err
 		}
 		return runCommand("launchctl", "bootout", domain+"/"+serviceLabel)
 	}

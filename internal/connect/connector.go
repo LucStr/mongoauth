@@ -115,6 +115,7 @@ const (
 	// handshakeTimeout bounds waiting for a client's first message.
 	handshakeTimeout = 30 * time.Second
 	maxFirstMessage  = 64 << 10
+	maxFirstReply    = 1 << 20
 )
 
 func New(envs []*Env, log *slog.Logger) *Connector {
@@ -244,11 +245,15 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 	}
 	defer up.Close()
 	defer context.AfterFunc(ctx, func() { up.Close() })()
+	var reply []byte
 	if _, err = up.Write(first.Raw); err == nil {
-		_, err = br.Peek(1)
+		reply, err = wire.ReadFrame(br, maxFirstReply)
 	}
 	if err != nil {
 		refuse(wire.HostUnreachable, "mongoauth connect: "+e.Server.Host+" did not answer the login: "+err.Error())
+		return
+	}
+	if _, err := conn.Write(reply); err != nil {
 		return
 	}
 	_ = up.SetDeadline(time.Time{})

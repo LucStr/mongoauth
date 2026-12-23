@@ -58,7 +58,7 @@ func TestValidate(t *testing.T) {
 		{"cli client that is not allowed", minimal + "cliClientId: other\n", "must be listed in oidc.allowedClients"},
 		{"two instances", strings.Replace(minimal, "instances: [", "instances: [{name: b}, ", 1), "exactly one entry"},
 		{"a health address without a port", minimal + "listen: {health: localhost}\n", "listen.health"},
-		{"negative duration", minimal + "limits: {upstreamTimeout: -1s}\n", "limits.upstreamTimeout must be positive"},
+		{"negative duration", minimal + "limits: {handshakeTimeout: -1s}\n", "limits.handshakeTimeout must be positive"},
 		{"host list", uri("mongodb://a:27017,b:27017"), ""},
 		{"host list with TLS spelled out", uri("mongodb://a:27017/?tls=true"), ""},
 		{"no port", uri("mongodb://a,b:27017"), "list of host:port"},

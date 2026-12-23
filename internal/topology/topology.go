@@ -42,12 +42,14 @@ type Options struct {
 	Interval time.Duration
 	// Timeout bounds each poll, and each lookup of the member list.
 	Timeout time.Duration
-	MaxLag  time.Duration
 	Log     *slog.Logger
 }
 
 // maxBad consecutive bad polls move the read pin, and stop offering a primary that does not answer.
 const maxBad = 3
+
+// maxLag is how far a secondary may be behind the newest member and still be read.
+const maxLag = time.Minute
 
 // Topology holds the current primary, the one pinned secondary and the connections to both.
 type Topology struct {
@@ -55,7 +57,6 @@ type Topology struct {
 
 	mu       sync.Mutex
 	members  []string
-	bad      map[string]int
 	role     map[string]Role
 	selected map[Role]string
 	// election is the highest election id seen. A primary with a lower one was replaced, even when its
@@ -63,7 +64,9 @@ type Topology struct {
 	election string
 	// silent counts the rounds in a row in which the primary did not answer.
 	silent int
-	links  map[*link]bool
+	// bad counts the bad polls in a row of the pinned secondary.
+	bad   int
+	links map[*link]bool
 }
 
 type link struct {
@@ -72,7 +75,7 @@ type link struct {
 }
 
 func New(o Options) *Topology {
-	return &Topology{o: o, bad: map[string]int{}, role: map[string]Role{}, selected: map[Role]string{}, links: map[*link]bool{}}
+	return &Topology{o: o, role: map[string]Role{}, selected: map[Role]string{}, links: map[*link]bool{}}
 }
 
 // Run polls every Interval until ctx ends.
@@ -170,7 +173,7 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 	}
 	readable := func(addr string) bool {
 		o, ok := seen[addr]
-		return ok && o.Role == Secondary && !o.LastWrite.IsZero() && newest.Sub(o.LastWrite) < t.o.MaxLag
+		return ok && o.Role == Secondary && !o.LastWrite.IsZero() && newest.Sub(o.LastWrite) < maxLag
 	}
 	// The selected members are judged even after they left the list.
 	known := map[string]bool{t.selected[Primary]: true, t.selected[Secondary]: true}
@@ -178,7 +181,6 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 	for _, addr := range members {
 		known[addr] = true
 	}
-	maps.DeleteFunc(t.bad, func(addr string, _ int) bool { return !known[addr] })
 	maps.DeleteFunc(t.role, func(addr string, _ Role) bool { return !known[addr] })
 	for addr := range known {
 		if o, ok := seen[addr]; ok {
@@ -186,11 +188,6 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 				t.o.Log.Info("node role", "node", addr, "role", o.Role.String())
 			}
 			t.role[addr] = o.Role
-		}
-		if readable(addr) {
-			t.bad[addr] = 0
-		} else {
-			t.bad[addr]++
 		}
 	}
 
@@ -223,6 +220,10 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 	}
 
 	pin := t.selected[Secondary]
+	t.bad++
+	if readable(pin) {
+		t.bad = 0
+	}
 	o, answered := seen[pin]
 	reason := ""
 	switch {
@@ -230,7 +231,7 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 		reason = "no node was selected"
 	case answered && o.Role != Secondary:
 		reason = "node is no longer secondary"
-	case t.bad[pin] >= maxBad:
+	case t.bad >= maxBad:
 		reason = "node is lagging or not answering"
 	}
 	if reason != "" {
@@ -238,6 +239,7 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 		if i := slices.IndexFunc(members, readable); i >= 0 {
 			next = members[i]
 		}
+		t.bad = 0
 		cuts = append(cuts, t.move(Secondary, next, reason)...)
 	}
 }

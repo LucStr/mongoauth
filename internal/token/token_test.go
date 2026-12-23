@@ -178,9 +178,13 @@ func TestFetchOutlivesRequest(t *testing.T) {
 	defer srv.Close()
 	signer, _ := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: key, KeyID: "k1"}}, nil)
 	raw, _ := jwt.Signed(signer).Claims(map[string]any{}).Serialize()
-	set := &keySet{url: srv.URL, algs: []string{"RS256"}}
+	set := &keySet{url: srv.URL, algs: []string{"RS256"}, lifetime: context.Background()}
 	if _, err := set.VerifySignature(ctx, raw); err != nil {
 		t.Errorf("the fetch ended with its request: %v", err)
+	}
+	set = &keySet{url: srv.URL, algs: []string{"RS256"}, lifetime: ctx}
+	if _, err := set.VerifySignature(context.Background(), raw); err == nil {
+		t.Error("the fetch outlived serve")
 	}
 }
 

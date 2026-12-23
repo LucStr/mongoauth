@@ -36,15 +36,13 @@ const scope = "github.com/LucStr/mongoauth/internal/proxy"
 // Timing is how often members and profiles are looked at; only tests differ from DefaultTiming.
 type Timing struct {
 	PollInterval, PollTimeout time.Duration
-	// MaxLag is how far a secondary may be behind the newest member and still be read.
-	MaxLag time.Duration
 	// CheckRetry is the first wait after a failed profile check.
 	CheckInterval, CheckRetry time.Duration
 	// ProfileGrace is how long a new process waits for every profile before it turns ready with some.
 	ProfileGrace time.Duration
 }
 
-var DefaultTiming = Timing{PollInterval: 5 * time.Second, PollTimeout: 2 * time.Second, MaxLag: time.Minute,
+var DefaultTiming = Timing{PollInterval: 5 * time.Second, PollTimeout: 2 * time.Second,
 	CheckInterval: 10 * time.Minute, CheckRetry: time.Second, ProfileGrace: 2 * time.Minute}
 
 type Server struct {
@@ -101,7 +99,7 @@ func New(cfg *config.Config, up *config.Upstream, timing Timing, verifier *token
 	resolver := &upstream.Resolver{Seeds: seeds}
 	s.topo = topology.New(topology.Options{
 		Resolve: resolver.Resolve, Poll: s.prober.Poll, Retain: s.prober.Retain, Log: log,
-		Interval: timing.PollInterval, Timeout: timing.PollTimeout, MaxLag: timing.MaxLag,
+		Interval: timing.PollInterval, Timeout: timing.PollTimeout,
 	})
 	if err := s.registerGauges(); err != nil {
 		return nil, err

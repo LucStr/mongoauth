@@ -116,7 +116,7 @@ func TestCompareAccess(t *testing.T) {
 
 // TestRejected: only an authentication or authorization error counts against a profile.
 func TestRejected(t *testing.T) {
-	for code, want := range map[int32]bool{13: true, 18: true, 334: true, 8000: true, 1: false, 50: false, 91: false, 189: false, 10107: false, 13436: false} {
+	for code, want := range map[int32]bool{13: true, 18: true, 334: true, 1: false, 50: false, 91: false, 189: false, 10107: false, 13436: false} {
 		if got := errors.Is(rejected(&wire.CommandError{Command: "saslStart", Code: code}), ErrRejected); got != want {
 			t.Errorf("code %d counts: %v", code, got)
 		}

@@ -160,11 +160,11 @@ func TestFrozenSecondary(t *testing.T) {
 		moved = at
 		return err == nil && !isPrimary && at != pinned
 	})
-	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
-		return d["node"] == pinned && d["reason"] == "node is lagging or not answering"
-	}) {
-		t.Error("no connection to the frozen member was cut")
-	}
+	waitFor(t, 2*time.Second, "a connection to the frozen member to be logged as cut", func() bool {
+		return slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
+			return d["node"] == pinned && d["reason"] == "node is lagging or not answering"
+		})
+	})
 	if lines := p.log.lines("profile refused"); len(lines) > 0 {
 		t.Errorf("a member that does not answer counted as a failed check: %v", lines)
 	}
@@ -316,10 +316,10 @@ func TestExpiryDuringLogin(t *testing.T) {
 		t.Fatalf("with a fresh token the buffered write must work, or this test proves nothing: %v %v", doc, err)
 	}
 	delay.Store(int64(800 * time.Millisecond))
-	doc, err := attempt("too late", 3*time.Second)
+	doc, err := attempt("too late", 2*time.Second)
 	delay.Store(0)
-	if err == nil && (doc.Lookup("ok").AsFloat64() == 1 || !strings.Contains(doc.Lookup("errmsg").StringValue(), "token expired during the login")) {
-		t.Errorf("answer %v, want a refusal", doc)
+	if err != nil || doc.Lookup("ok").AsFloat64() != 0 || !strings.Contains(doc.Lookup("errmsg").StringValue(), "token expired during the login") {
+		t.Errorf("answer %v, err %v, want a refusal with the reason", doc, err)
 	}
 	time.Sleep(2 * time.Second)
 	if written("too late") {

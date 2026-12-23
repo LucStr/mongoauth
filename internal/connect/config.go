@@ -1,7 +1,6 @@
 package connect
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -263,6 +262,6 @@ func (f *File) RemoveEnv(name string) {
 
 // readDetails is the authorization_details a login asks for: one row that reads every database.
 func readDetails(d *api.Discovery) json.RawMessage {
-	b, _ := json.Marshal([]map[string]any{{"type": cmp.Or(d.DetailsType, "mongodb"), "locations": []string{d.Audience}, "identifier": "*", "actions": []string{"read"}}})
+	b, _ := json.Marshal([]map[string]any{{"type": d.DetailsType, "locations": []string{d.Audience}, "identifier": "*", "actions": []string{"read"}}})
 	return b
 }

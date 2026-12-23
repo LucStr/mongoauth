@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,12 +329,12 @@ func TestStoreDecides(t *testing.T) {
 		// Refresh tokens rotate: "<who>-<n>" gives an access token of who and "<who>-<n+1>".
 		_ = r.ParseForm()
 		who, _, ok := strings.Cut(r.PostForm.Get("refresh_token"), "-")
+		if during != nil {
+			during()
+		}
 		if !ok {
 			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 			return
-		}
-		if during != nil {
-			during()
 		}
 		n++
 		fmt.Fprintf(w, `{"access_token":"access of %s %d","refresh_token":"%s-%d","expires_in":3600}`, who, n, who, n)
@@ -388,6 +389,14 @@ func TestStoreDecides(t *testing.T) {
 		t.Errorf("a logout after a failed save: %q", got)
 	}
 
+	// Another process rotated the token between this one's read and its refresh.
+	store = memStore{"k": "used up"}
+	connect = process(store)
+	during = func() { during = nil; store["k"] = "alice-0" }
+	if got := get(connect); !strings.HasPrefix(got, "access of alice") {
+		t.Errorf("a used-up token that was replaced meanwhile: %q", got)
+	}
+
 	// Another process logs in as bob, or logs out, while this one's refresh is on its way.
 	for _, tt := range []struct{ left, want, stored string }{{"bob-0", "access of bob", "bob-"}, {"", "not logged in", ""}} {
 		store = memStore{"k": "alice-0"}
@@ -411,10 +420,10 @@ func (*refusingStore) Set(string, string) error { return errors.New("keychain lo
 // TestRefreshFailures: only the issuer's word that a refresh token is no longer valid asks for a new
 // login; anything else passes by itself, opens no browser and leaves the stored token alone.
 func TestRefreshFailures(t *testing.T) {
-	var answer http.HandlerFunc
+	var answer atomic.Value // http.HandlerFunc; an aborted request orders nothing
 	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
-			answer(w, r)
+			answer.Load().(http.HandlerFunc)(w, r)
 			return
 		}
 		fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
@@ -437,7 +446,7 @@ func TestRefreshFailures(t *testing.T) {
 		}, false},
 	}
 	for _, tt := range tests {
-		answer = tt.answer
+		answer.Store(tt.answer)
 		opened := 0
 		store := memStore{"k": "stored"}
 		c := newSource(t, issuer.URL, store, func(string) error { opened++; return nil })
@@ -493,6 +502,41 @@ func TestLogin(t *testing.T) {
 	}
 	if c.access != "by authorization_code" || store["k"] != "new" {
 		t.Errorf("access %q, stored %q", c.access, store["k"])
+	}
+
+	// The new login cannot be saved while another person's is stored: the new one still counts.
+	c = newSource(t, issuer.URL, &refusingStore{memStore{"k": "alice"}}, c.opts.OpenBrowser)
+	if err := c.Login(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-foreign
+	if tok, err := c.Token(context.Background()); err != nil || tok != "by authorization_code" {
+		t.Errorf("after a login that could not be saved: %q, %v", tok, err)
+	}
+}
+
+// TestRefreshOutlivesClient: a client that gives up does not lose the token the issuer rotated to.
+func TestRefreshOutlivesClient(t *testing.T) {
+	release := make(chan struct{})
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			<-release
+			fmt.Fprint(w, `{"access_token":"access","refresh_token":"rotated","expires_in":3600}`)
+			return
+		}
+		fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
+	}))
+	defer issuer.Close()
+	store := memStore{"k": "old"}
+	c := newSource(t, issuer.URL, store, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.TokenWithoutLogin(ctx); err == nil || !strings.Contains(err.Error(), "still being refreshed") {
+		t.Errorf("the first client: %v", err)
+	}
+	close(release)
+	if tok, err := c.TokenWithoutLogin(context.Background()); err != nil || tok != "access" || store["k"] != "rotated" {
+		t.Errorf("the next client: %q, %v, stored %q", tok, err, store["k"])
 	}
 }
 

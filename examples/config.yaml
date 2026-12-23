@@ -29,11 +29,10 @@ limits:
   maxConnectionAge: 12h             # every connection is cut after this; a write one also at its token's exp
   maxConnectionsPerUser: 200        # open connections per subject
   maxConnections: 1024              # open connections in total, upgraded ones included; more are closed at once
-  maxPreAuthConnections: 512        # connections that have not sent a verified token yet
+  maxPreAuthConnections: 512        # connections that are not admitted yet
   maxPreAuthConnectionsPerIP: 0     # the same per client address; 0 is off (keep it off behind an address-rewriting load balancer)
   handshakeTimeout: 10s             # TLS plus request headers, and again for the client's first message
   preAuthMaxBytes: 65536            # request headers, and separately the client's first message
-  upstreamTimeout: 15s              # dialing a member and logging in
 
 instances:                          # exactly one
   - name: main                                        # required

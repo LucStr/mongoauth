@@ -39,7 +39,8 @@ type Claims struct {
 type Verifier struct {
 	cfg      config.OIDC
 	verifier atomic.Pointer[oidc.IDTokenVerifier]
-	keys     atomic.Pointer[keySet]
+	// keys is only read by tests, which age the set.
+	keys atomic.Pointer[keySet]
 }
 
 func NewVerifier(cfg config.OIDC) *Verifier {
@@ -64,6 +65,7 @@ func (v *Verifier) Start(ctx context.Context, log *slog.Logger) {
 }
 
 func (v *Verifier) discover(ctx context.Context) error {
+	lifetime := ctx
 	ctx, cancel := context.WithTimeout(oidc.ClientContext(ctx, client), discoverTimeout)
 	defer cancel()
 	provider, err := oidc.NewProvider(ctx, v.cfg.Issuer)
@@ -90,7 +92,7 @@ func (v *Verifier) discover(ctx context.Context) error {
 	if len(algs) == 0 {
 		algs = []string{oidc.RS256}
 	}
-	keys := &keySet{url: meta.JWKSURL, every: refetchEvery, algs: algs}
+	keys := &keySet{url: meta.JWKSURL, every: refetchEvery, algs: algs, lifetime: lifetime}
 	if _, err := keys.fetch(ctx); err != nil {
 		return err
 	}
@@ -122,6 +124,9 @@ type keySet struct {
 	every time.Duration
 	// algs are the signing algorithms the verifier accepts.
 	algs []string
+	// lifetime ends the fetches that tokens start: each serves every waiting token, so it outlives the
+	// request that happened to start it, but not serve.
+	lifetime context.Context
 
 	mu        sync.Mutex
 	keys      []jose.JSONWebKey
@@ -145,8 +150,7 @@ func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 		return payload, nil
 	}
 	known := k.knows(kid)
-	// The fetch serves every waiting token, so it outlives the request that happened to start it.
-	fetched, err := k.fetch(context.WithoutCancel(ctx))
+	fetched, err := k.fetch(k.lifetime)
 	if payload, ok := k.verify(jws, kid); ok {
 		return payload, nil
 	}

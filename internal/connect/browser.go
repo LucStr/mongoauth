@@ -72,11 +72,13 @@ func newBrowserSource(env string, cfg TokenConfig, o Options) (*browserSource, e
 	return &browserSource{env: env, key: KeychainKey(env, cfg), cfg: cfg, details: details.String(), opts: o, log: o.Log.With("env", env)}, nil
 }
 
-// Login runs the browser login now. It never looks at the stored token, which stays until the new
-// one replaces it.
+// Login runs the browser login now. It never uses the stored token, which stays until the new one
+// replaces it.
 func (c *browserSource) Login(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Only notes what is stored: should saving fail, the old login there must not count as a change.
+	c.observe()
 	return c.browserLogin(ctx)
 }
 
@@ -106,8 +108,24 @@ func (c *browserSource) TokenWithoutLogin(ctx context.Context) (string, error) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer c.mu.Unlock()
-	return c.token(ctx, false)
+	type result struct {
+		tok string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer c.mu.Unlock()
+		// A refresh that is cut off may lose the token the issuer just rotated to, so only the
+		// waiting client gives up; oidcClient bounds each request.
+		tok, err := c.token(context.WithoutCancel(ctx), false)
+		done <- result{tok, err}
+	}()
+	select {
+	case r := <-done:
+		return r.tok, r.err
+	case <-ctx.Done():
+		return "", fmt.Errorf("the login to %s is still being refreshed; try again", c.env)
+	}
 }
 
 // token needs c.mu held.
@@ -127,6 +145,9 @@ func (c *browserSource) token(ctx context.Context, interactive bool) (string, er
 		}
 		tok, err := c.refresh(ctx, c.disc, refreshToken)
 		if errors.Is(err, errInvalidGrant) {
+			if c.observe() {
+				continue
+			}
 			c.log.Info("the stored login is no longer valid", "error", err)
 			break
 		}

@@ -142,14 +142,7 @@ func TestReadiness(t *testing.T) {
 			}
 			open[profile] = c
 		}
-		stuck, _, _ := dialServe(t, p, "write:orders", tok)
-		_, _ = stuck.Write(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}))
-		if _, err := stuck.answer(1); err != nil {
-			t.Fatal(err)
-		}
-		for i := range 10 {
-			_, _ = stuck.Write(opMsg(uint32(i+2), bson.D{{Key: "find", Value: "items"}, {Key: "batchSize", Value: mongotest.Documents}, {Key: "$db", Value: "orders"}}))
-		}
+		stuckClient(t, p, "write:orders", tok)
 		admin(t, password("another"))
 		defer admin(t, password("example-write-orders-password"))
 		waitFor(t, 10*time.Second, "the profile to be refused", func() bool { return p.profiles(t) == noWriter })
@@ -293,8 +286,25 @@ func TestGauges(t *testing.T) {
 	waitFor(t, 5*time.Second, "the rejected gauge", func() bool { return collect()["mongoauth.rbac.rejected"] == 1 })
 }
 
-// TestShutdown: serve ends quickly with upgraded connections open, in use, and half-way through
-// their first message.
+// stuckClient opens a connection, asks for more than the sockets' buffers hold and reads none of it.
+func stuckClient(t *testing.T, p *proxyUnderTest, profile, tok string) {
+	t.Helper()
+	c, status, body := dialServe(t, p, profile, tok)
+	if c == nil {
+		t.Fatal(status, body)
+	}
+	_, _ = c.Write(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}))
+	if _, err := c.answer(1); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		_, _ = c.Write(opMsg(uint32(i+2), bson.D{{Key: "find", Value: "items"}, {Key: "batchSize", Value: mongotest.Documents}, {Key: "$db", Value: "orders"}}))
+	}
+	time.Sleep(500 * time.Millisecond)
+}
+
+// TestShutdown: serve ends quickly with upgraded connections open, in use, before their first
+// message, and with a client that takes no bytes.
 func TestShutdown(t *testing.T) {
 	ctx := testContext(t)
 	p := startServe(t, nil)
@@ -306,11 +316,12 @@ func TestShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	silent, _, _ := dialServe(t, p, "read", tok)
+	stuckClient(t, p, "read", tok)
 	start := time.Now()
 	if err := p.stop(); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 8*time.Second {
+	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("shutdown took %v", took)
 	}
 	_ = silent.SetReadDeadline(time.Now().Add(time.Second))
