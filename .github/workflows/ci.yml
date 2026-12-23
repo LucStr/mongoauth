@@ -11,9 +11,15 @@ permissions:
 
 jobs:
   test:
-    name: Test
+    name: Test (MongoDB ${{ matrix.mongo }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mongo: ["8.0", "9.0"]
+    env:
+      MONGOAUTH_TEST_MONGO: ${{ matrix.mongo }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -23,17 +29,21 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
-      # The tests start this image; its binary is also the clickhouse-client the end-to-end tests drive.
-      - name: clickhouse-client
+      # The service install has code that only macOS compiles.
+      - run: GOOS=darwin go vet ./...
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: driver clients
+        working-directory: internal/mongotest/clients
         run: |
-          docker pull clickhouse/clickhouse-server:26.6
-          id=$(docker create clickhouse/clickhouse-server:26.6)
-          mkdir -p "$RUNNER_TEMP/bin"
-          docker cp "$id:/usr/bin/clickhouse" "$RUNNER_TEMP/bin/clickhouse"
-          docker rm "$id"
-          ln -s clickhouse "$RUNNER_TEMP/bin/clickhouse-client"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          npm ci --no-audit --no-fund
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet -r requirements.txt
+      - run: docker pull --quiet "mongo:$MONGOAUTH_TEST_MONGO"
       - run: go test -race -count=1 ./...
+        env:
+          MONGOAUTH_TEST_CLIENTS: "1"
 
   image:
     name: Image builds

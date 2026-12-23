@@ -1,0 +1,7 @@
+# How long a connection lasts, and when a process is ready
+
+The token is checked when a connection opens. A read connection lasts up to `maxConnectionAge` (12 h). A write connection also ends when its token expires, because a write token is typically issued for one approved run whose rights end then. The cutoff is computed before the login and bounds it, and it is the deadline of both sockets, so nothing is copied after it. A cut closes both sockets; mongod then ends a running read, while a multi-document update may finish, and the client does not learn how it ended.
+
+A wrong password or a role that is too broad only shows when a user logs in, so a profile is open only after a check that logs in and compares `connectionStatus` with what the profile promises: exactly the `read` role on every served database, or exactly six actions on one database. The check repeats every 10 minutes. Three rejections in a row close the profile and cut its connections until it passes again. A member that cannot be reached or is changing role proves nothing about the profile, so that is retried and not counted.
+
+A new process turns ready when keys, rules and every profile have passed. After `profileGrace` (2 min) it turns ready if at least one has. So a wrong secret never replaces a working process, and one broken user never keeps everyone else out, not even when the process is rescheduled. A process that was ready stays ready: a refusal that names the reason helps a client more than no process at all, and the gauges carry the alert.
