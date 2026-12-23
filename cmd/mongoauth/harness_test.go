@@ -21,6 +21,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/LucStr/mongoauth/internal/api"
 	"github.com/LucStr/mongoauth/internal/config"
@@ -33,6 +35,8 @@ var shared *mongotest.Env
 func TestMain(m *testing.M) {
 	os.Exit(func() int {
 		flag.Parse()
+		// The default provider would later replay every stopped server's gauges into TestGauges.
+		otel.SetMeterProvider(noop.NewMeterProvider())
 		if testing.Short() {
 			return m.Run()
 		}

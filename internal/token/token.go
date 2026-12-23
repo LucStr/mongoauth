@@ -83,7 +83,7 @@ func (v *Verifier) discover(ctx context.Context) error {
 		algs = []string{oidc.RS256}
 	}
 	keys := &keySet{url: meta.JWKSURL, every: refetchEvery}
-	if err := keys.fetch(ctx); err != nil {
+	if _, err := keys.fetch(ctx); err != nil {
 		return err
 	}
 	v.keys.Store(keys)
@@ -128,13 +128,29 @@ func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 	if payload, ok := k.verify(jws, kid); ok {
 		return payload, nil
 	}
-	if err := k.fetch(ctx); err != nil {
-		return nil, fmt.Errorf("fetch keys: %w", err)
-	}
+	known := k.knows(kid)
+	fetched, err := k.fetch(ctx)
 	if payload, ok := k.verify(jws, kid); ok {
 		return payload, nil
 	}
+	// An unknown key may be a new one the issuer already signs with, unless the set is fresh.
+	if err != nil || !fetched && !known {
+		if unavailable, ok := ctx.Value(unavailableKey{}).(*bool); ok {
+			*unavailable = true
+		}
+		return nil, ErrUnavailable
+	}
 	return nil, errors.New("failed to verify signature")
+}
+
+// unavailableKey holds a *bool that VerifySignature sets, because go-oidc flattens its error to text.
+type unavailableKey struct{}
+
+// knows reports whether the set has a key that kid may name.
+func (k *keySet) knows(kid string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return kid == "" || slices.ContainsFunc(k.keys, func(key jose.JSONWebKey) bool { return key.KeyID == kid })
 }
 
 func (k *keySet) verify(jws *jose.JSONWebSignature, kid string) ([]byte, bool) {
@@ -151,12 +167,12 @@ func (k *keySet) verify(jws *jose.JSONWebSignature, kid string) ([]byte, bool) {
 	return nil, false
 }
 
-// fetch replaces the keys when a fetch is due and returns nil when it is not.
-func (k *keySet) fetch(ctx context.Context) error {
+// fetch replaces the keys when a fetch is due; fetched is false when it is not.
+func (k *keySet) fetch(ctx context.Context) (fetched bool, err error) {
 	k.mu.Lock()
 	if !k.due() {
 		k.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	k.inflight = true
 	k.mu.Unlock()
@@ -166,10 +182,10 @@ func (k *keySet) fetch(ctx context.Context) error {
 	k.inflight = false
 	if err != nil {
 		k.failedAt = time.Now()
-		return err
+		return false, err
 	}
 	k.keys, k.fetchedAt, k.failedAt = keys, time.Now(), time.Time{}
-	return nil
+	return true, nil
 }
 
 func (k *keySet) get(ctx context.Context) ([]jose.JSONWebKey, error) {
@@ -206,15 +222,22 @@ func (k *keySet) get(ctx context.Context) ([]jose.JSONWebKey, error) {
 // Ready reports whether discovery and the first JWKS fetch succeeded.
 func (v *Verifier) Ready() bool { return v.verifier.Load() != nil }
 
-// ErrDenied wraps every reason a token is refused; its message is safe to show the client.
+// ErrDenied wraps every reason a token is refused for good; its message is safe to show the client.
 var ErrDenied = errors.New("token rejected")
+
+// ErrUnavailable means the token could not be checked now: the same token may pass later.
+var ErrUnavailable = errors.New("the issuer's signing keys are not available; try again in a few seconds")
 
 func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
 	verifier := v.verifier.Load()
 	if verifier == nil {
-		return Claims{}, fmt.Errorf("%w: issuer not reachable yet", ErrDenied)
+		return Claims{}, ErrUnavailable
 	}
-	tok, err := verifier.Verify(ctx, raw)
+	var unavailable bool
+	tok, err := verifier.Verify(context.WithValue(ctx, unavailableKey{}, &unavailable), raw)
+	if unavailable {
+		return Claims{}, ErrUnavailable
+	}
 	if err != nil {
 		return Claims{}, fmt.Errorf("%w: %s", ErrDenied, reason(err))
 	}

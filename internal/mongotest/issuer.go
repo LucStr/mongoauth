@@ -22,7 +22,7 @@ const (
 
 // Row is one authorization_details row for Audience.
 func Row(identifier string, actions ...string) map[string]any {
-	return map[string]any{"type": "mongodb", "locations": []string{Audience}, "identifier": identifier, "actions": actions}
+	return map[string]any{"type": "mongodb", "locations": []string{Audience}, "identifier": identifier, "actions": append([]string{}, actions...)}
 }
 
 // Claims are a token's contents; the zero value is a valid token of User that reads everything.

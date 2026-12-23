@@ -42,11 +42,8 @@ func (s *Server) decide(name string, g *grant) (*profile, *failure) {
 	case err != nil:
 		return nil, refuse(http.StatusForbidden, "no access to %s for %s: %v", name, g.Username, err)
 	}
-	if ok, _ := p.state(); !ok {
-		return nil, refuse(http.StatusServiceUnavailable, "profile %s is not available: its upstream login does not pass its check", name)
-	}
-	if _, err := s.topo.Select(p.role); err != nil {
-		return nil, refuse(http.StatusServiceUnavailable, "%v", err)
+	if f := s.available(p); f != nil {
+		return nil, f
 	}
 	return p, nil
 }

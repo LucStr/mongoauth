@@ -1,0 +1,8 @@
+{
+  "name": "mongoauth-test-clients",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mongodb": "8.0.0"
+  }
+}

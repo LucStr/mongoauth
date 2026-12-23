@@ -1,0 +1,286 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+
+	"github.com/LucStr/mongoauth/internal/api"
+	"github.com/LucStr/mongoauth/internal/config"
+	"github.com/LucStr/mongoauth/internal/mongotest"
+)
+
+// profiles are the profiles a run token may open now, asked one database at a time.
+func (p *proxyUnderTest) profiles(t *testing.T) string {
+	t.Helper()
+	var open []string
+	for profile, row := range map[string]map[string]any{"read": mongotest.Row("*", "read"),
+		"write:catalog": mongotest.Row("catalog/*", "write"), "write:orders": mongotest.Row("orders/*", "write")} {
+		var body json.RawMessage
+		tok := shared.Issuer.Token(mongotest.Claims{Rows: []map[string]any{row}})
+		status := p.get(t, api.AccessPath, tok, &body)
+		if status == http.StatusOK && string(body) == `{"profiles":["`+profile+`"]}` {
+			open = append(open, profile)
+		} else if status != http.StatusServiceUnavailable && string(body) != `{"profiles":[]}` {
+			t.Errorf("%s: %d %s", profile, status, body)
+		}
+	}
+	slices.Sort(open)
+	return strings.Join(open, " ")
+}
+
+// TestReadiness: a login that is wrong, too broad or too narrow keeps a new process unready; after
+// the grace it serves without that profile and opens it once the login is right, and it never turns
+// ready while no profile works.
+func TestReadiness(t *testing.T) {
+	ctx := testContext(t)
+	admin := func(t *testing.T, cmds ...bson.D) {
+		t.Helper()
+		for _, cmd := range cmds {
+			if err := shared.Admin(ctx, cmd); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := shared.Synced(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	password := func(pwd string) bson.D {
+		return bson.D{{Key: "updateUser", Value: "mongoauth-write-orders"}, {Key: "pwd", Value: pwd}, {Key: "mechanisms", Value: bson.A{"SCRAM-SHA-256"}}}
+	}
+	roles := func(user string, roles ...any) bson.D {
+		return bson.D{{Key: "updateUser", Value: user}, {Key: "roles", Value: bson.A(roles)}}
+	}
+	on := func(role, db string) bson.D { return bson.D{{Key: "role", Value: role}, {Key: "db", Value: db}} }
+	reader := []any{on("read", "catalog"), on("read", "orders")}
+	writer := on("mongoauthWrite-orders", "admin")
+	actions := func(list ...string) bson.D {
+		return bson.D{{Key: "updateRole", Value: "mongoauthWrite-orders"}, {Key: "privileges", Value: bson.A{bson.D{
+			{Key: "resource", Value: bson.D{{Key: "db", Value: "orders"}, {Key: "collection", Value: ""}}}, {Key: "actions", Value: list}}}}}
+	}
+	exact := []string{"find", "insert", "update", "remove", "listCollections", "listIndexes"}
+	const all, noReader, noWriter = "read write:catalog write:orders", "write:catalog write:orders", "read write:catalog"
+	tests := []struct {
+		name       string
+		break_     bson.D
+		fix        bson.D
+		open, says string
+	}{
+		{"wrong password", password("another"), password("example-write-orders-password"), noWriter, "Authentication failed"},
+		{"reader with one more role", roles("mongoauth-read", append(slices.Clone(reader), on("clusterMonitor", "admin"))...), roles("mongoauth-read", reader...), noReader, "too much: clusterMonitor on admin"},
+		{"reader that may write", roles("mongoauth-read", on("readWrite", "catalog"), reader[0], reader[1]), roles("mongoauth-read", reader...), noReader, "too much: readWrite on catalog"},
+		{"reader without a database", roles("mongoauth-read", reader[0]), roles("mongoauth-read", reader...), noReader, "missing: read on orders"},
+		{"writer with a second database", roles("mongoauth-write-orders", writer, on("read", "catalog")), roles("mongoauth-write-orders", writer), noWriter, "privileges on"},
+		{"writer with one more action", actions(append(slices.Clone(exact), "dropCollection")...), actions(exact...), noWriter, "too much: dropCollection"},
+		{"writer without an action", actions(exact[1:]...), actions(exact...), noWriter, "missing: find"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admin(t, tt.break_)
+			fixed := false
+			defer func() {
+				if !fixed {
+					admin(t, tt.fix)
+				}
+			}()
+			const grace = 4 * time.Second
+			start := time.Now()
+			p := startServe(t, func(c *config.Config) bool { c.Limits.ProfileGrace = config.Duration(grace); return false })
+			waitFor(t, 3*time.Second, "the good profiles", func() bool { return dials(p.addr) && p.profiles(t) == tt.open })
+			if code := p.readyz(); code != http.StatusServiceUnavailable || time.Since(start) >= grace {
+				t.Fatalf("readyz %d after %v, want 503 within the grace", code, time.Since(start))
+			}
+			waitFor(t, 2*grace, "readiness after the grace", func() bool { return p.readyz() == http.StatusOK })
+			if got := p.profiles(t); got != tt.open {
+				t.Errorf("open profiles %q, want %q", got, tt.open)
+			}
+			if !strings.Contains(p.log.String(), tt.says) {
+				t.Errorf("the log does not say %q", tt.says)
+			}
+			admin(t, tt.fix)
+			fixed = true
+			waitFor(t, 10*time.Second, "the fixed profile to open", func() bool { return p.profiles(t) == all })
+		})
+	}
+	t.Run("no profile works", func(t *testing.T) {
+		p := startServe(t, func(c *config.Config) bool {
+			c.Limits.ProfileGrace = config.Duration(time.Second)
+			if err := shared.Credentials(c.Instances[0].CredentialsFile, func(users map[string]map[string]string) {
+				for name, u := range users {
+					if u["password"] = "wrong"; name == "read" {
+						delete(users, name)
+					}
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return false
+		})
+		time.Sleep(3 * time.Second)
+		if code := p.readyz(); code != http.StatusServiceUnavailable {
+			t.Errorf("readyz %d, want 503", code)
+		}
+	})
+	t.Run("a profile breaks while serving", func(t *testing.T) {
+		p := startServe(t, nil)
+		admin(t, password("another"))
+		defer admin(t, password("example-write-orders-password"))
+		waitFor(t, 10*time.Second, "the profile to be refused", func() bool { return p.profiles(t) == noWriter })
+		var refused api.Error
+		if status := p.get(t, api.ConnectPath+"?profile=write:orders", shared.Issuer.Token(mongotest.Claims{Rows: everything()}), &refused); status != http.StatusServiceUnavailable || !strings.Contains(refused.Error, "has not passed its check") {
+			t.Errorf("%d %q", status, refused.Error)
+		}
+		if code := p.readyz(); code != http.StatusOK {
+			t.Errorf("readyz %d, want a running process to stay ready", code)
+		}
+	})
+}
+
+// TestTemporaryRefusals: clients take a 4xx as final, so everything that passes by itself is a 503.
+func TestTemporaryRefusals(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*config.Config)
+		reason string
+	}{
+		{"keys not loaded", func(c *config.Config) { c.OIDC.Issuer = "http://" + freeAddr(t) }, "signing keys are not available"},
+		{"rules not loaded", func(c *config.Config) { c.RBAC.Dir = "/nonexistent" }, "access rules are not loaded"},
+		{"profile not checked", func(c *config.Config) { c.Instances[0].URI = "mongodb://" + freeAddr(t) }, "profile read is not available"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := startServe(t, func(c *config.Config) bool { tt.change(c); return false })
+			waitFor(t, 5*time.Second, "serve to listen", func() bool { return dials(p.addr) })
+			time.Sleep(500 * time.Millisecond)
+			for _, path := range []string{api.AccessPath, api.ConnectPath + "?profile=read"} {
+				var refused api.Error
+				if status := p.get(t, path, shared.Issuer.Token(mongotest.Claims{}), &refused); status != http.StatusServiceUnavailable || !strings.Contains(refused.Error, tt.reason) {
+					t.Errorf("%s: %d %q, want 503 %q", path, status, refused.Error, tt.reason)
+				}
+			}
+			if code := p.readyz(); code != http.StatusServiceUnavailable {
+				t.Errorf("readyz %d, want 503", code)
+			}
+		})
+	}
+}
+
+// TestRules: a revoked binding stops new connections, a rejected change keeps the old rules, and a
+// rule for a database that is not served is rejected here though lint cannot see it.
+func TestRules(t *testing.T) {
+	p := startServe(t, nil)
+	unserved := "---\napiVersion: mongoauth.dev/v1alpha1\nkind: MongoRole\nmetadata: {name: hidden}\nspec: {rows: [{identifier: hidden/*, actions: [write]}]}\n"
+	path := p.write(t, "rbac/rules.yaml", rules+unserved)
+	if code := lint([]string{path[:strings.LastIndex(path, "/")]}); code != 0 {
+		t.Errorf("lint: %d", code)
+	}
+	waitFor(t, 5*time.Second, "the rejection", func() bool {
+		return strings.Contains(p.log.String(), "row hidden/* names a database that is not served")
+	})
+	if got := p.profiles(t); got != "read write:catalog write:orders" {
+		t.Errorf("after a rejected change: %q", got)
+	}
+	p.write(t, "rbac/rules.yaml", strings.Replace(rules, "alice@example.com", "zoe@example.com", 1))
+	waitFor(t, 5*time.Second, "the revoke", func() bool { return p.profiles(t) == "" })
+}
+
+// TestGauges: alerts read these names and also alert when a gauge stops arriving, so each is there
+// in every collection, from the start and with its healthy value.
+func TestGauges(t *testing.T) {
+	previous := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	defer otel.SetMeterProvider(previous)
+	collect := func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				g, ok := m.Data.(metricdata.Gauge[int64])
+				if !ok {
+					t.Errorf("%s is a %T, not a gauge", m.Name, m.Data)
+				}
+				for _, dp := range g.DataPoints {
+					name := m.Name
+					if v, ok := dp.Attributes.Value("mongoauth.profile"); ok {
+						name += " " + v.AsString()
+					}
+					out[name] = dp.Value
+				}
+			}
+		}
+		return out
+	}
+	p := startServe(t, func(c *config.Config) bool {
+		c.Instances[0].URI = "mongodb://" + freeAddr(t) // nothing listens there
+		return false
+	})
+	unhealthy := map[string]int64{"mongoauth.rbac.rejected": 0, "mongoauth.secondary.healthy": 0,
+		"mongoauth.profile.ok read": 0, "mongoauth.profile.ok write:catalog": 0, "mongoauth.profile.ok write:orders": 0}
+	waitFor(t, 5*time.Second, "the rules", func() bool { return len(p.log.lines("access rules loaded")) > 0 })
+	var refused api.Error
+	if status := p.get(t, api.AccessPath, shared.Issuer.Token(mongotest.Claims{}), &refused); status != http.StatusServiceUnavailable || refused.Error == "" {
+		t.Errorf("access without a member: %d %q, want 503", status, refused.Error)
+	}
+	if got := collect(); !maps.Equal(got, unhealthy) {
+		t.Errorf("before anything works: %v, want %v", got, unhealthy)
+	}
+	if err := p.stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader = sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	p = startServe(t, nil)
+	healthy := map[string]int64{"mongoauth.rbac.rejected": 0, "mongoauth.secondary.healthy": 1,
+		"mongoauth.profile.ok read": 1, "mongoauth.profile.ok write:catalog": 1, "mongoauth.profile.ok write:orders": 1}
+	for i := range 3 {
+		if got := collect(); !maps.Equal(got, healthy) {
+			t.Errorf("collection %d while nothing changes: %v, want %v", i+1, got, healthy)
+		}
+	}
+	p.write(t, "rbac/rules.yaml", "nonsense")
+	waitFor(t, 5*time.Second, "the rejected gauge", func() bool { return collect()["mongoauth.rbac.rejected"] == 1 })
+}
+
+// TestShutdown: serve ends quickly with upgraded connections open, in use, and half-way through
+// their first message.
+func TestShutdown(t *testing.T) {
+	ctx := testContext(t)
+	p := startServe(t, nil)
+	tok := shared.Issuer.Token(mongotest.Claims{})
+	uri := p.startConnect(t, listener{profile: "read", token: tok})[0]
+	c := client(t, uri)
+	cur, err := c.Database("orders").Collection("items").Find(ctx, bson.D{})
+	if err != nil || !cur.Next(ctx) {
+		t.Fatal(err)
+	}
+	silent, _, _ := dialServe(t, p, "read", tok)
+	start := time.Now()
+	if err := p.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Errorf("shutdown took %v", took)
+	}
+	_ = silent.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := silent.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
+		t.Errorf("the silent connection is still open: %v", err)
+	}
+	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool { return d["reason"] == "shutdown" }) {
+		t.Error("no connection was logged as cut by the shutdown")
+	}
+}

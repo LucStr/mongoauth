@@ -273,6 +273,9 @@ func (s *Server) authenticate(r *http.Request, a *attempt) (*grant, *failure) {
 		return nil, refuse(http.StatusUnauthorized, "send the token as Authorization: Bearer")
 	}
 	claims, err := s.verifier.Verify(r.Context(), strings.TrimSpace(raw))
+	if errors.Is(err, token.ErrUnavailable) {
+		return nil, refuse(http.StatusServiceUnavailable, "%v", err)
+	}
 	if err != nil {
 		return nil, refuse(http.StatusUnauthorized, "%v", err)
 	}
@@ -287,6 +290,19 @@ func (s *Server) authenticate(r *http.Request, a *attempt) (*grant, *failure) {
 	return g, nil
 }
 
+// available returns a temporary refusal while p cannot be opened by anyone.
+func (s *Server) available(p *profile) *failure {
+	if ok, _ := p.state(); !ok {
+		return refuse(http.StatusServiceUnavailable, "profile %s is not available: its upstream login has not passed its check", p.name)
+	}
+	if _, err := s.topo.Select(p.role); err != nil {
+		return refuse(http.StatusServiceUnavailable, "%v", err)
+	}
+	return nil
+}
+
+// access answers only when every profile the token allows can be opened now: clients take a list
+// as final, so a profile that is missing for the moment must not look like a denied one.
 func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 	g, f := s.authenticate(r, &attempt{})
 	if f != nil {
@@ -295,9 +311,11 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 	}
 	out := api.Access{Profiles: []string{}}
 	for _, p := range rbac.Allowed(s.names, g.bound, g.Details) {
-		if ok, _ := s.profiles[p].state(); ok {
-			out.Profiles = append(out.Profiles, string(p))
+		if f := s.available(s.profiles[p]); f != nil {
+			s.fail(w, f)
+			return
 		}
+		out.Profiles = append(out.Profiles, string(p))
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -75,42 +76,43 @@ func TestUnknownKeyRefetch(t *testing.T) {
 		name   string
 		before func()
 		token  string
-		ok     bool
+		err    error
 		want   int32 // fetches after the step
 	}{
-		{"known key", nil, sign(known, "k1"), true, 1},
-		{"unknown kid right after the first fetch", nil, sign(stranger, "nope"), false, 1},
-		{"unknown kid once the window passed", age, sign(stranger, "nope"), false, 2},
-		{"unknown kid again", nil, sign(stranger, "nope"), false, 2},
-		{"bad signature under a known kid", nil, sign(stranger, "k1"), false, 2},
+		{"known key", nil, sign(known, "k1"), nil, 1},
+		{"unknown kid right after the first fetch", nil, sign(stranger, "nope"), ErrUnavailable, 1},
+		{"unknown kid once the window passed", age, sign(stranger, "nope"), ErrDenied, 2},
+		{"unknown kid again", nil, sign(stranger, "nope"), ErrUnavailable, 2},
+		{"bad signature under a known kid", nil, sign(stranger, "k1"), ErrDenied, 2},
 		{"rotated key before the window passed", func() {
 			mu.Lock()
 			published = append(published, jose.JSONWebKey{Key: &added.PublicKey, KeyID: "k2", Algorithm: "RS256", Use: "sig"})
 			mu.Unlock()
-		}, sign(added, "k2"), false, 2},
-		{"rotated key after it", age, sign(added, "k2"), true, 3},
+		}, sign(added, "k2"), ErrUnavailable, 2},
+		{"rotated key after it", age, sign(added, "k2"), nil, 3},
 		{"rotation while the issuer fails", func() {
 			mu.Lock()
 			published = append(published, jose.JSONWebKey{Key: &third.PublicKey, KeyID: "k3", Algorithm: "RS256", Use: "sig"})
 			mu.Unlock()
 			failNext.Store(true)
 			age()
-		}, sign(third, "k3"), false, 4},
-		{"within the retry backoff", nil, sign(third, "k3"), false, 4},
+		}, sign(third, "k3"), ErrUnavailable, 4},
+		{"within the retry backoff", nil, sign(third, "k3"), ErrUnavailable, 4},
 		{"after the retry backoff", func() {
 			k := v.keys.Load()
 			k.mu.Lock()
 			k.failedAt = k.failedAt.Add(-retryAfter - 100*time.Millisecond)
 			k.mu.Unlock()
-		}, sign(third, "k3"), true, 5},
+		}, sign(third, "k3"), nil, 5},
 	}
 	for _, s := range steps {
 		if s.before != nil {
 			s.before()
 		}
-		for range 20 {
-			if _, err := v.Verify(ctx, s.token); (err == nil) != s.ok {
-				t.Fatalf("%s: err %v, want ok %v", s.name, err, s.ok)
+		for i := range 20 {
+			// Only the call that fetched knows that an unknown key is unknown to the issuer too.
+			if _, err := v.Verify(ctx, s.token); !errors.Is(err, s.err) && (i == 0 || !errors.Is(err, ErrUnavailable)) {
+				t.Fatalf("%s: err %v, want %v", s.name, err, s.err)
 			}
 		}
 		if got := fetches.Load(); got != s.want {

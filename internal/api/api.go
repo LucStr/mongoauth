@@ -27,7 +27,8 @@ type Discovery struct {
 	AccessHelp  string   `json:"access_help,omitempty"`
 }
 
-// Access is the profiles the token may open now; one whose upstream login fails its check is left out.
+// Access is the profiles the token may open. While one of them is temporarily unavailable the answer
+// is a 503 Error instead.
 type Access struct {
 	Profiles []string `json:"profiles"`
 }
