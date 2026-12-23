@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/LucStr/mongoauth/internal/api"
 	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
 	"github.com/LucStr/mongoauth/internal/proxy"
@@ -238,7 +239,8 @@ func TestMaxConnectionAge(t *testing.T) {
 	})
 }
 
-// slowMember forwards to a member; while delay is set, each chunk of the member's answers waits.
+// slowMember forwards to a member; while delay is set, each chunk of the member's answers waits, and
+// while it is negative, only the connections that are already open work.
 func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -254,6 +256,9 @@ func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
 			}
 			go func() {
 				defer conn.Close()
+				if delay.Load() < 0 {
+					return
+				}
 				up, err := net.Dial("tcp", member)
 				if err != nil {
 					return
@@ -266,7 +271,7 @@ func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
 					if err != nil {
 						return
 					}
-					time.Sleep(time.Duration(delay.Load()))
+					time.Sleep(time.Duration(max(0, delay.Load())))
 					if _, err := conn.Write(buf[:n]); err != nil {
 						return
 					}
@@ -275,6 +280,38 @@ func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
 		}
 	}()
 	return "localhost:" + port(ln.Addr().String())
+}
+
+// TestFailedRechecks: when new logins fail for a reason that is not the profile's, such as a member's
+// expired certificate, an open profile stays open and the cause is logged once, not every second.
+func TestFailedRechecks(t *testing.T) {
+	var delay atomic.Int64
+	p := startServe(t, func(c *config.Config, _ *proxy.Timing) bool {
+		var members []string
+		for _, m := range shared.Members {
+			members = append(members, slowMember(t, m, &delay))
+		}
+		c.Instances[0].URI = "mongodb://" + strings.Join(members, ",")
+		return true
+	})
+	delay.Store(-1)
+	count := func() (n int) {
+		for _, l := range p.log.lines("profile check failed") {
+			if l["profile"] == "read" && strings.Contains(l["error"].(string), "EOF") {
+				n++
+			}
+		}
+		return n
+	}
+	waitFor(t, 5*time.Second, "the failed check in the log", func() bool { return count() > 0 })
+	time.Sleep(2 * time.Second)
+	if n := count(); n != 1 || len(p.log.lines("profile refused")) > 0 {
+		t.Errorf("logged %d times, refused %v", n, p.log.lines("profile refused"))
+	}
+	var a api.Access
+	if status := p.get(t, api.AccessPath, shared.Issuer.Token(mongotest.Claims{}), &a); status != 200 || len(a.Profiles) != 1 {
+		t.Errorf("access %d %v, want the profile still open", status, a.Profiles)
+	}
 }
 
 // TestExpiryDuringLogin: a token that expires while serve logs in opens nothing, and a write the

@@ -47,7 +47,7 @@ docker run -v /etc/mongoauth:/etc/mongoauth -p 8443:8443 -p 127.0.0.1:8080:8080 
   ghcr.io/lucstr/mongoauth:v0.1.0 serve --config /etc/mongoauth/config.yaml
 ```
 
-The health port has no authentication, and `/readyz` names members and failed checks: keep it private. The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready; a rollout cuts open connections.
+The health port has no authentication, and `/readyz` names members and failed checks: keep it private. The image runs as uid 65532 and needs no writable filesystem. `GET :8080/readyz` answers 200 once every profile's user has logged in and holds exactly the expected rights, or after 2 minutes if at least one has; the others are refused until they pass. Roll out with the old process still running until the new one is ready, and check `mongoauth.profile.ok` or its log before you stop the old one: after 2 minutes it is also ready with some profiles refused. A rollout cuts open connections, and while both processes take connections a pool can span two secondaries and lose a cursor. If that matters more than a short outage, stop the old one first.
 
 Binaries for macOS and Linux (amd64, arm64) are attached to each [release](https://github.com/LucStr/mongoauth/releases). On macOS download them with `curl`, or run `xattr -d com.apple.quarantine mongoauth`.
 

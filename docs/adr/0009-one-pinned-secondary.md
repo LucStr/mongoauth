@@ -12,4 +12,4 @@ serve resolves the member list and polls each member every 5 s. A secondary is h
 
 A read can still reach a member for a few seconds after it was elected primary. Reads can lag writes; a program that checks its own write reads through the write URI. Without a healthy secondary reads are refused rather than sent to the primary.
 
-mongoauth runs as one replica: two would pin independently and could split one pool. After a replica set is created anew behind the same address, its elections start over, so restart serve.
+mongoauth runs as one replica: two would pin independently and could split one pool, as the old and the new one can for the moments they overlap in a rollout. After a replica set is created anew behind the same address, its elections start over, so restart serve.

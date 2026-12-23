@@ -171,23 +171,20 @@ func (s *Server) watch(ctx context.Context, p *profile) {
 				s.log.Info("profile open", "profile", string(p.name))
 			}
 		} else {
-			if errors.Is(err, upstream.ErrRejected) {
+			rejected := errors.Is(err, upstream.ErrRejected)
+			if rejected {
 				fails++
 			}
 			wasOK, before := p.state()
-			if ok := wasOK && fails < failuresToRefuse; !ok {
-				p.set(false, err)
-				switch {
-				case !wasOK && before.Error() == err.Error():
-				case errors.Is(err, upstream.ErrRejected):
-					s.log.Error("profile refused", "profile", string(p.name), "error", err, "failures", fails)
-				default:
-					s.log.Warn("profile not checked", "profile", string(p.name), "error", err)
-				}
-				next, retry = retry, min(2*retry, retryGrowth*first)
-			} else {
-				next = first
+			ok := wasOK && fails < failuresToRefuse
+			p.set(ok, err)
+			switch news := before == nil || !ok && before.Error() != err.Error(); {
+			case rejected && !ok && (wasOK || news):
+				s.log.Error("profile refused", "profile", string(p.name), "error", err, "failures", fails)
+			case news:
+				s.log.Warn("profile check failed", "profile", string(p.name), "error", err)
 			}
+			next, retry = retry, min(2*retry, retryGrowth*first)
 		}
 		select {
 		case <-ctx.Done():

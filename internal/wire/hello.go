@@ -54,7 +54,7 @@ func (m *Message) ClientReply(upstream bson.Raw) ([]byte, error) {
 }
 
 // metadata builds the client document of hello: "<user>/<application>", then the client's driver,
-// os, platform and env as far as they fit; mongod requires driver.name, driver.version and os.type.
+// os and platform as far as they fit; mongod requires driver.name, driver.version and os.type.
 func metadata(user string, hello bson.Raw) bson.D {
 	str := func(path ...string) string {
 		v, err := hello.LookupErr(append([]string{"client"}, path...)...)
@@ -73,24 +73,17 @@ func metadata(user string, hello bson.Raw) bson.D {
 	app := truncate(printable(user)+"/"+str("application", "name"), maxAppName)
 	driverName, driverVersion := or(str("driver", "name"), "mongoauth"), or(str("driver", "version"), "unknown")
 	osType := or(str("os", "type"), "unknown")
-	optional := []struct{ doc, key string }{{"os", "name"}, {"os", "architecture"}, {"os", "version"}, {"", "platform"}, {"", "env"}}
+	optional := [][]string{{"os", "name"}, {"os", "architecture"}, {"os", "version"}, {"platform"}}
 	for keep := len(optional); ; {
 		osDoc := bson.D{{Key: "type", Value: osType}}
 		var tail bson.D
 		for _, o := range optional[:keep] {
-			switch {
-			case o.doc == "os":
-				if s := str("os", o.key); s != "" {
-					osDoc = append(osDoc, bson.E{Key: o.key, Value: s})
-				}
-			case o.key == "platform":
-				if s := str("platform"); s != "" {
-					tail = append(tail, bson.E{Key: "platform", Value: s})
-				}
+			switch s := str(o...); {
+			case s == "":
+			case o[0] == "os":
+				osDoc = append(osDoc, bson.E{Key: o[1], Value: s})
 			default:
-				if v, err := hello.LookupErr("client", o.key); err == nil && v.Type == bson.TypeEmbeddedDocument {
-					tail = append(tail, bson.E{Key: o.key, Value: v})
-				}
+				tail = append(tail, bson.E{Key: o[0], Value: s})
 			}
 		}
 		doc := append(bson.D{

@@ -150,7 +150,7 @@ func TestMetadata(t *testing.T) {
 			"alice@example.com/", [][]string{{"driver", "name"}, {"os", "type"}}, [][]string{{"env"}}},
 		{"long application name", "alice@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: long}}}, {Key: "driver", Value: driver}, {Key: "os", Value: os}},
 			"", [][]string{{"os", "version"}}, nil},
-		{"long platform and env", "alice@example.com", bson.D{{Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: long}, {Key: "env", Value: bson.D{{Key: "x", Value: long}}}},
+		{"long platform, and env, which is not passed on", "alice@example.com", bson.D{{Key: "driver", Value: driver}, {Key: "os", Value: os}, {Key: "platform", Value: long}, {Key: "env", Value: bson.D{{Key: "x", Value: "forged\n"}}}},
 			"alice@example.com/", [][]string{{"os", "version"}}, [][]string{{"platform"}, {"env"}}},
 		{"everything long", strings.Repeat("a", 200) + "@example.com", bson.D{{Key: "application", Value: bson.D{{Key: "name", Value: long}}},
 			{Key: "driver", Value: bson.D{{Key: "name", Value: long}, {Key: "version", Value: long}}}, {Key: "os", Value: bson.D{{Key: "type", Value: long}, {Key: "name", Value: long}}}},

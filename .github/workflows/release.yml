@@ -54,6 +54,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # This job is not logged in to the registry, so it sees what everyone sees.
+      - name: The image is public
+        run: |
+          docker manifest inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mongoauth:$GITHUB_REF_NAME" > /dev/null ||
+            { echo "::error::make the mongoauth package public in its settings on GitHub, then re-run this job"; exit 1; }
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
