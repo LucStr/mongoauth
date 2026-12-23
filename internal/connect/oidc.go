@@ -19,7 +19,7 @@ import (
 )
 
 // loginMu lets one browser login hold the callback port at a time, so a second environment's
-// login waits instead of failing to bind; it is always taken after Connector.mu.
+// login waits instead of failing to bind; it is always taken after browserSource.mu.
 var loginMu sync.Mutex
 
 // oidcClient bounds every issuer call, so a stalled issuer cannot hold a token fetch forever.
@@ -69,7 +69,7 @@ func discover(ctx context.Context, issuer string) (*discovery, error) {
 }
 
 // login runs the authorization code flow with PKCE through the browser and a loopback redirect.
-func (c *Connector) login(ctx context.Context, d *discovery) (*tokenResponse, error) {
+func (c *browserSource) login(ctx context.Context, d *discovery) (*tokenResponse, error) {
 	loginMu.Lock()
 	defer loginMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -119,18 +119,18 @@ func (c *Connector) login(ctx context.Context, d *discovery) (*tokenResponse, er
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {c.opts.ClientID},
+		"client_id":             {c.cfg.ClientID},
 		"redirect_uri":          {redirect},
-		"scope":                 {c.opts.Scope},
+		"scope":                 {c.cfg.Scope},
 		"state":                 {state},
 		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
 		"code_challenge_method": {"S256"},
 	}
-	if c.opts.Resource != "" {
-		params.Set("resource", c.opts.Resource)
+	if c.cfg.Resource != "" {
+		params.Set("resource", c.cfg.Resource)
 	}
-	if c.opts.AuthorizationDetails != "" {
-		params.Set("authorization_details", c.opts.AuthorizationDetails)
+	if c.details != "" {
+		params.Set("authorization_details", c.details)
 	}
 	authURL := d.AuthorizationEndpoint + "?" + params.Encode()
 	c.log.Info("log in through your browser", "url", authURL)
@@ -157,14 +157,14 @@ func (c *Connector) login(ctx context.Context, d *discovery) (*tokenResponse, er
 	})
 }
 
-func (c *Connector) refresh(ctx context.Context, d *discovery, refreshToken string) (*tokenResponse, error) {
+func (c *browserSource) refresh(ctx context.Context, d *discovery, refreshToken string) (*tokenResponse, error) {
 	return c.tokenRequest(ctx, d, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}})
 }
 
-func (c *Connector) tokenRequest(ctx context.Context, d *discovery, form url.Values) (*tokenResponse, error) {
-	form.Set("client_id", c.opts.ClientID)
-	if c.opts.Resource != "" {
-		form.Set("resource", c.opts.Resource)
+func (c *browserSource) tokenRequest(ctx context.Context, d *discovery, form url.Values) (*tokenResponse, error) {
+	form.Set("client_id", c.cfg.ClientID)
+	if c.cfg.Resource != "" {
+		form.Set("resource", c.cfg.Resource)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {

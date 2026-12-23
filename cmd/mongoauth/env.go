@@ -12,7 +12,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/LucStr/mongoauth/internal/connect"
-	"github.com/LucStr/mongoauth/internal/connector"
 )
 
 // defaultAPIPort is serve's default port, used when `env add` names a host without one.
@@ -85,7 +84,7 @@ func envAdd(f *connect.File, cfgPath, name, host string, o connect.AddOptions, l
 		host = net.JoinHostPort(host, defaultAPIPort)
 	}
 	server := "https://" + host
-	d, err := connector.FetchDiscovery(context.Background(), cmp.Or(o.CA, f.ServerCA), server)
+	d, err := connect.FetchDiscovery(context.Background(), cmp.Or(o.CA, f.ServerCA), server)
 	if err != nil {
 		return err
 	}

@@ -1,11 +1,12 @@
-// Package connect holds the connector's building blocks: the connect.yaml format, database tokens
-// from a browser login or a token file, and the per-user service that runs the connector.
 package connect
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -13,30 +14,6 @@ import (
 
 	"github.com/zalando/go-keyring"
 )
-
-// TokenSource hands out a database token for one connection or request.
-type TokenSource interface {
-	Token(ctx context.Context) (string, error)
-}
-
-type Options struct {
-	Issuer   string
-	ClientID string
-	// Resource is sent as the RFC 8707 resource parameter and becomes the token's audience.
-	Resource string
-	Scope    string
-	// AuthorizationDetails is the RFC 9396 authorization_details parameter, JSON; empty sends none.
-	AuthorizationDetails string
-	// CallbackPort is the loopback port of the login redirect; 0 picks a free one (RFC 8252).
-	CallbackPort int
-	// OpenBrowser opens the login URL; the URL is also logged in case it fails.
-	OpenBrowser func(url string) error
-	Store       TokenStore
-	// StoreKey names the refresh token in Store.
-	StoreKey string
-	// MemoryOnlyWarning is logged once when Store refuses the refresh token; empty is connect's.
-	MemoryOnlyWarning string
-}
 
 // ConnectMemoryOnly is the warning of a long-running connector whose keychain keeps nothing.
 const ConnectMemoryOnly = "no unlocked keychain; token kept in memory only, you will log in again when mongoauth connect restarts"
@@ -63,10 +40,13 @@ func (Keychain) Delete(key string) error {
 	return nil
 }
 
-// Connector gets database tokens through a browser login and keeps them fresh with the refresh token.
-type Connector struct {
-	opts Options
-	log  *slog.Logger
+// browserSource gets database tokens through a browser login and keeps them fresh with the refresh token.
+type browserSource struct {
+	env, key string
+	cfg      TokenConfig
+	details  string
+	opts     Options
+	log      *slog.Logger
 
 	mu        sync.Mutex
 	disc      *discovery
@@ -83,29 +63,34 @@ type Connector struct {
 // accessMargin is how long a cached access token must still be valid; serve checks it only at connect.
 const accessMargin = 30 * time.Second
 
-func New(opts Options, log *slog.Logger) *Connector {
-	return &Connector{opts: opts, log: log}
+func newBrowserSource(env string, cfg TokenConfig, o Options) (*browserSource, error) {
+	var details bytes.Buffer
+	if err := json.Compact(&details, cfg.AuthorizationDetails); err != nil {
+		return nil, fmt.Errorf("token.authorizationDetails: %w", err)
+	}
+	cfg.Scope = cmp.Or(cfg.Scope, LoginScope)
+	return &browserSource{env: env, key: KeychainKey(env, cfg), cfg: cfg, details: details.String(), opts: o, log: o.Log.With("env", env)}, nil
 }
 
 // Login runs the browser login now, ignoring any stored refresh token, and keeps its tokens.
-func (c *Connector) Login(ctx context.Context) error {
+func (c *browserSource) Login(ctx context.Context) error {
 	c.mu.Lock()
 	c.access, c.saved, c.unsaved = "", "", ""
 	c.mu.Unlock()
 	// A store that cannot delete cannot keep the new token either; Set's failure is the one warning.
-	_ = c.opts.Store.Delete(c.opts.StoreKey)
+	_ = c.opts.Store.Delete(c.key)
 	_, err := c.Token(ctx)
 	return err
 }
 
 // ErrLoginRequired is returned by TokenWithoutLogin when only a browser login could give a token.
-var ErrLoginRequired = errors.New("browser login required")
+var ErrLoginRequired = errors.New("not logged in")
 
 // ErrLoginInProgress is returned by TokenWithoutLogin while a browser login is running.
-var ErrLoginInProgress = errors.New("browser login in progress")
+var ErrLoginInProgress = errors.New("a browser login is running")
 
 // Token returns a database token valid for at least accessMargin, refreshing or logging in as needed.
-func (c *Connector) Token(ctx context.Context) (string, error) {
+func (c *browserSource) Token(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.token(ctx, true)
@@ -113,10 +98,10 @@ func (c *Connector) Token(ctx context.Context) (string, error) {
 
 // TokenWithoutLogin is Token without the browser login: it uses the cached or refreshed token only,
 // and polls for mu so a Token that turns into a browser login while it waits sends it away at once.
-func (c *Connector) TokenWithoutLogin(ctx context.Context) (string, error) {
+func (c *browserSource) TokenWithoutLogin(ctx context.Context) (string, error) {
 	for !c.mu.TryLock() {
 		if c.loggingIn.Load() {
-			return "", ErrLoginInProgress
+			return "", fmt.Errorf("%w; try again when it is done", ErrLoginInProgress)
 		}
 		select {
 		case <-ctx.Done():
@@ -129,11 +114,11 @@ func (c *Connector) TokenWithoutLogin(ctx context.Context) (string, error) {
 }
 
 // token needs c.mu held.
-func (c *Connector) token(ctx context.Context, interactive bool) (string, error) {
+func (c *browserSource) token(ctx context.Context, interactive bool) (string, error) {
 	refreshToken := c.unsaved
 	if refreshToken == "" {
 		// Store decides: another process may have logged in again, refreshed or logged out.
-		stored, err := c.opts.Store.Get(c.opts.StoreKey)
+		stored, err := c.opts.Store.Get(c.key)
 		if err == nil || errors.Is(err, keyring.ErrNotFound) {
 			if stored != c.saved {
 				c.access, c.saved = "", stored
@@ -145,7 +130,7 @@ func (c *Connector) token(ctx context.Context, interactive bool) (string, error)
 		return c.access, nil
 	}
 	if c.disc == nil {
-		d, err := discover(ctx, c.opts.Issuer)
+		d, err := discover(ctx, c.cfg.Issuer)
 		if err != nil {
 			return "", err
 		}
@@ -160,7 +145,7 @@ func (c *Connector) token(ctx context.Context, interactive bool) (string, error)
 	}
 	if tok == nil {
 		if !interactive {
-			return "", ErrLoginRequired
+			return "", fmt.Errorf("%w to %s; run mongoauth login %s", ErrLoginRequired, c.env, c.env)
 		}
 		c.loggingIn.Store(true)
 		tok, err = c.login(ctx, c.disc)
@@ -172,7 +157,7 @@ func (c *Connector) token(ctx context.Context, interactive bool) (string, error)
 	c.access = tok.AccessToken
 	c.accessExp = accessExpiry(tok, time.Now())
 	if tok.RefreshToken != "" {
-		if err := c.opts.Store.Set(c.opts.StoreKey, tok.RefreshToken); err != nil {
+		if err := c.opts.Store.Set(c.key, tok.RefreshToken); err != nil {
 			c.saved, c.unsaved = "", tok.RefreshToken
 			if !c.storeWarned {
 				c.storeWarned = true

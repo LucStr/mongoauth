@@ -1,4 +1,4 @@
-package connector
+package connect
 
 import (
 	"context"
@@ -20,7 +20,9 @@ import (
 
 type staticToken string
 
-func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
+func (s staticToken) Token(context.Context) (string, error)             { return string(s), nil }
+func (s staticToken) TokenWithoutLogin(context.Context) (string, error) { return string(s), nil }
+func (s staticToken) Login(context.Context) error                       { return nil }
 
 // hello is a client's first message.
 func hello(t *testing.T) []byte {

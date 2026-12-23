@@ -44,6 +44,14 @@ func (f *FileSource) Token(context.Context) (string, error) {
 	return tok, nil
 }
 
+// TokenWithoutLogin is Token: a file never needs a login.
+func (f *FileSource) TokenWithoutLogin(ctx context.Context) (string, error) { return f.Token(ctx) }
+
+// Login has nothing to do for a file.
+func (f *FileSource) Login(context.Context) error {
+	return errors.New("the token comes from the file " + f.Path + "; there is no login")
+}
+
 // read returns the file's token; its errors are for the client and never repeat the content.
 func (f *FileSource) read() (string, error) {
 	b, err := os.ReadFile(f.Path)

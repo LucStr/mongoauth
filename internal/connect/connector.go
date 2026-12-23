@@ -1,10 +1,10 @@
-// Package connector is `mongoauth connect`: it serves MongoDB clients on loopback addresses and
-// forwards each connection to a mongoauth serve with that environment's token.
-package connector
+// Package connect is `mongoauth connect` and the commands around it: the yaml format, database
+// tokens from a browser login or a file, the loopback listeners that forward MongoDB clients to a
+// mongoauth serve, and the per-user service that runs them.
+package connect
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -24,30 +24,41 @@ import (
 	"time"
 
 	"github.com/LucStr/mongoauth/internal/api"
-	"github.com/LucStr/mongoauth/internal/connect"
 	"github.com/LucStr/mongoauth/internal/wire"
 )
+
+// TokenSource hands out an environment's database tokens.
+type TokenSource interface {
+	// Token may open the browser to log in, so only commands a person runs call it.
+	Token(ctx context.Context) (string, error)
+	// TokenWithoutLogin never does; its error tells a client what to do instead.
+	TokenWithoutLogin(ctx context.Context) (string, error)
+	// Login logs in anew, whatever is stored.
+	Login(ctx context.Context) error
+}
 
 // Env is one mongoauth deployment and where its tokens come from.
 type Env struct {
 	Name   string
 	Server *url.URL
 	TLS    *tls.Config
-	Tokens connect.TokenSource
+	Tokens TokenSource
 }
 
-// Options carry what the environments' browser logins need.
+// Options carry what browser logins need.
 type Options struct {
-	Store        connect.TokenStore
-	OpenBrowser  func(url string) error
+	Store TokenStore
+	// OpenBrowser opens the login URL; the URL is also logged in case it fails.
+	OpenBrowser func(url string) error
+	// CallbackPort is the loopback port of the login redirect; 0 picks a free one (RFC 8252).
 	CallbackPort int
 	Log          *slog.Logger
-	// MemoryOnlyWarning replaces connect's warning when the keychain refuses a refresh token.
+	// MemoryOnlyWarning is logged once when Store refuses the refresh token; empty is ConnectMemoryOnly.
 	MemoryOnlyWarning string
 }
 
-// BuildEnvs turns a config checked by connect.File.Validate into environments.
-func BuildEnvs(f *connect.File, o Options) ([]*Env, error) {
+// BuildEnvs turns a config checked by File.Validate into environments.
+func BuildEnvs(f *File, o Options) ([]*Env, error) {
 	var envs []*Env
 	for _, name := range f.EnvNames() {
 		ec := f.Environments[name]
@@ -61,16 +72,9 @@ func BuildEnvs(f *connect.File, o Options) ([]*Env, error) {
 		}
 		e := &Env{Name: name, Server: u, TLS: serverTLS(roots)}
 		if t := ec.Token; t.File != "" {
-			e.Tokens = &connect.FileSource{Path: t.File, Field: t.Field, StatusFile: t.StatusFile}
-		} else {
-			var details bytes.Buffer
-			if err := json.Compact(&details, t.AuthorizationDetails); err != nil {
-				return nil, fmt.Errorf("environment %s: token.authorizationDetails: %w", name, err)
-			}
-			e.Tokens = connect.New(connect.Options{
-				Issuer: t.Issuer, ClientID: t.ClientID, Resource: t.Resource, Scope: cmp.Or(t.Scope, connect.LoginScope), AuthorizationDetails: details.String(),
-				CallbackPort: o.CallbackPort, OpenBrowser: o.OpenBrowser, Store: o.Store, StoreKey: connect.KeychainKey(name, t), MemoryOnlyWarning: o.MemoryOnlyWarning,
-			}, o.Log.With("env", name))
+			e.Tokens = &FileSource{Path: t.File, Field: t.Field, StatusFile: t.StatusFile}
+		} else if e.Tokens, err = newBrowserSource(name, t, o); err != nil {
+			return nil, fmt.Errorf("environment %s: %w", name, err)
 		}
 		envs = append(envs, e)
 	}
@@ -123,53 +127,25 @@ func (c *Connector) Env(name string) *Env {
 	return nil
 }
 
-// passive hands out a token without ever opening a browser.
-type passive interface {
-	TokenWithoutLogin(context.Context) (string, error)
-}
-
-// token never starts a browser login: a driver retries in the background, and each retry would open
-// a browser window. LogInMissing and `mongoauth login` do that instead.
-func (e *Env) token(ctx context.Context) (string, error) {
-	src, ok := e.Tokens.(passive)
-	if !ok {
-		return e.Tokens.Token(ctx)
-	}
-	tok, err := src.TokenWithoutLogin(ctx)
-	switch {
-	case errors.Is(err, connect.ErrLoginInProgress):
-		return "", fmt.Errorf("logging in to %s in the browser; try again when that is done", e.Name)
-	case errors.Is(err, connect.ErrLoginRequired):
-		return "", fmt.Errorf("not logged in to %s; run mongoauth login %s", e.Name, e.Name)
-	}
-	return tok, err
-}
-
-// LogInMissing runs the browser login for every environment without a usable refresh token.
+// LogInMissing runs the browser login for every environment that needs one. Clients' connections
+// never do: a driver retries in the background, and each retry would open a browser window.
 func (c *Connector) LogInMissing(ctx context.Context) {
 	for _, e := range c.envs {
-		src, ok := e.Tokens.(passive)
-		if !ok || ctx.Err() != nil {
-			continue
-		}
-		_, err := src.TokenWithoutLogin(ctx)
-		if errors.Is(err, connect.ErrLoginInProgress) {
-			continue
-		}
-		if errors.Is(err, connect.ErrLoginRequired) {
+		_, err := e.Tokens.TokenWithoutLogin(ctx)
+		if errors.Is(err, ErrLoginRequired) {
 			c.log.Info("not logged in; logging in", "env", e.Name)
 			_, err = e.Tokens.Token(ctx)
 		}
-		if err != nil && ctx.Err() == nil {
-			c.log.Warn("could not log in; restart mongoauth connect, or with a working keychain run mongoauth login "+e.Name, "env", e.Name, "error", err)
+		if err != nil && !errors.Is(err, ErrLoginInProgress) && ctx.Err() == nil {
+			c.log.Warn("no token yet", "env", e.Name, "error", err)
 		}
 	}
 }
 
 // Run serves every listener until ctx ends or one fails, then cuts the open connections.
-func (c *Connector) Run(ctx context.Context, listeners []connect.Listener) error {
+func (c *Connector) Run(ctx context.Context, listeners []Listener) error {
 	if len(listeners) == 0 {
-		return errors.New("no listeners; add one under listeners: in connect.yaml")
+		return errors.New("no listeners; add one under listeners: in yaml")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -247,7 +223,7 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 	// The client may be gone long before a stalled issuer or serve answers.
 	setup, cancel := context.WithTimeout(ctx, c.HandshakeTimeout)
 	defer cancel()
-	tok, err := e.token(setup)
+	tok, err := e.Tokens.TokenWithoutLogin(setup)
 	if err != nil {
 		refuse(wire.AuthenticationFailed, "mongoauth connect: "+err.Error())
 		return

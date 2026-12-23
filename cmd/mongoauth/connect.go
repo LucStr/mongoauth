@@ -15,7 +15,6 @@ import (
 	"syscall"
 
 	"github.com/LucStr/mongoauth/internal/connect"
-	"github.com/LucStr/mongoauth/internal/connector"
 )
 
 const defaultCallbackPort = 8250
@@ -81,18 +80,18 @@ var (
 	browser                     = openBrowser
 )
 
-func newConnector(f *connect.File, callbackPort int, log *slog.Logger) (*connector.Connector, error) {
+func newConnector(f *connect.File, callbackPort int, log *slog.Logger) (*connect.Connector, error) {
 	return newConnectorWarning(f, callbackPort, log, "")
 }
 
-func newConnectorWarning(f *connect.File, callbackPort int, log *slog.Logger, memoryOnly string) (*connector.Connector, error) {
-	envs, err := connector.BuildEnvs(f, connector.Options{
+func newConnectorWarning(f *connect.File, callbackPort int, log *slog.Logger, memoryOnly string) (*connect.Connector, error) {
+	envs, err := connect.BuildEnvs(f, connect.Options{
 		Store: keychain, OpenBrowser: browser, CallbackPort: callbackPort, Log: log, MemoryOnlyWarning: memoryOnly,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return connector.New(envs, log), nil
+	return connect.New(envs, log), nil
 }
 
 func callbackPortOf(f *connect.File) int {
@@ -165,7 +164,7 @@ func runLogin(ctx context.Context, f *connect.File, name string, log *slog.Logge
 	if err != nil {
 		return err
 	}
-	if err := c.Env(name).Tokens.(*connect.Connector).Login(ctx); err != nil {
+	if err := c.Env(name).Tokens.Login(ctx); err != nil {
 		return err
 	}
 	return c.PrintAccess(ctx, os.Stdout, os.Stderr, []string{name}, f.Listeners)

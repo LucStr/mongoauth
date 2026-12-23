@@ -105,7 +105,7 @@ func TestLockedKeychain(t *testing.T) {
 			c.LogInMissing(ctx)
 			e := c.Env("prod")
 			for range 3 {
-				if _, err := e.Tokens.(*connect.Connector).TokenWithoutLogin(ctx); err != nil {
+				if _, err := e.Tokens.TokenWithoutLogin(ctx); err != nil {
 					return err
 				}
 			}

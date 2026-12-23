@@ -1,4 +1,4 @@
-package connector
+package connect
 
 import (
 	"context"
@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/LucStr/mongoauth/internal/api"
-	"github.com/LucStr/mongoauth/internal/connect"
 )
 
 // apiTimeout bounds one request of a command, which unlike a client's connection may wait.
@@ -49,7 +48,7 @@ func (e *Env) Access(ctx context.Context) ([]string, error) {
 
 // PrintAccess writes the profiles each environment's token may open, with the local URI of those a
 // listener serves, and failures to errOut.
-func (c *Connector) PrintAccess(ctx context.Context, out, errOut io.Writer, names []string, listeners []connect.Listener) error {
+func (c *Connector) PrintAccess(ctx context.Context, out, errOut io.Writer, names []string, listeners []Listener) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "ENV\tPROFILE\tURI")
 	var empty []string
@@ -64,7 +63,7 @@ func (c *Connector) PrintAccess(ctx context.Context, out, errOut io.Writer, name
 		}
 		for _, p := range profiles {
 			uri := "-"
-			if i := slices.IndexFunc(listeners, func(l connect.Listener) bool { return l.Env == name && l.Profile == p }); i >= 0 {
+			if i := slices.IndexFunc(listeners, func(l Listener) bool { return l.Env == name && l.Profile == p }); i >= 0 {
 				uri = listeners[i].URI()
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\n", name, p, uri)

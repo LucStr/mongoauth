@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -166,6 +165,18 @@ func TestAccessExpiry(t *testing.T) {
 	}
 }
 
+// newSource is a browser login whose refresh token is in store under "k".
+func newSource(t *testing.T, issuer string, store TokenStore, browser func(string) error) *browserSource {
+	t.Helper()
+	c, err := newBrowserSource("prod", TokenConfig{Issuer: issuer, ClientID: "cli", AuthorizationDetails: []byte("[]")},
+		Options{Store: store, OpenBrowser: browser, Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.key = "k"
+	return c
+}
+
 type memStore map[string]string
 
 func (m memStore) Get(k string) (string, error) { return m[k], nil }
@@ -197,8 +208,7 @@ func TestTokenWithoutLogin(t *testing.T) {
 		{"refresh works", "good", nil},
 	} {
 		opened := 0
-		c := New(Options{Issuer: issuer.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": tt.stored}, StoreKey: "k",
-			OpenBrowser: func(string) error { opened++; return nil }}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		c := newSource(t, issuer.URL, memStore{"k": tt.stored}, func(string) error { opened++; return nil })
 		tok, err := c.TokenWithoutLogin(context.Background())
 		if !errors.Is(err, tt.wantErr) || opened != 0 || (err == nil) != (tok != "") {
 			t.Errorf("%s: token %q, err %v, browser opened %d times", tt.name, tok, err, opened)
@@ -215,8 +225,7 @@ func TestTokenWithoutLogin(t *testing.T) {
 	}))
 	defer slow.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	c := New(Options{Issuer: slow.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": "revoked"}, StoreKey: "k",
-		OpenBrowser: func(string) error { return nil }}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := newSource(t, slow.URL, memStore{"k": "revoked"}, func(string) error { return nil })
 	done := make(chan struct{})
 	go func() { _, _ = c.Token(ctx); close(done) }()
 	<-refreshing
@@ -325,10 +334,10 @@ func TestStoreDecides(t *testing.T) {
 		fmt.Fprintf(w, `{"access_token":"access of %s %d","refresh_token":"%s-%d","expires_in":3600}`, who, n, who, n)
 	}))
 	defer issuer.Close()
-	process := func(store TokenStore) *Connector {
-		return New(Options{Issuer: issuer.URL, ClientID: "cli", Store: store, StoreKey: "k"}, slog.New(slog.DiscardHandler))
+	process := func(store TokenStore) *browserSource {
+		return newSource(t, issuer.URL, store, nil)
 	}
-	get := func(c *Connector) string {
+	get := func(c *browserSource) string {
 		t.Helper()
 		tok, err := c.TokenWithoutLogin(context.Background())
 		if err != nil {
@@ -353,7 +362,7 @@ func TestStoreDecides(t *testing.T) {
 		t.Errorf("after a login as bob: %q", got)
 	}
 	delete(store, "k")
-	if got := get(connect); got != ErrLoginRequired.Error() {
+	if got := get(connect); got != "not logged in to prod; run mongoauth login prod" {
 		t.Errorf("after logout: %q", got)
 	}
 
