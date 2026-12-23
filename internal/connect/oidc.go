@@ -1,0 +1,198 @@
+package connect
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/LucStr/mongoauth/internal/config"
+)
+
+// oidcClient bounds every issuer call, so a stalled issuer cannot hold a token fetch forever.
+// It follows no redirect, whose target would get the login code or the refresh token unchecked.
+var oidcClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// errInvalidGrant is the issuer's answer that a refresh token is used up, revoked or expired.
+var errInvalidGrant = errors.New("invalid_grant")
+
+type discovery struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+}
+
+type tokenResponse struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token"`
+	ExpiresIn        int    `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+func discover(ctx context.Context, issuer string) (*discovery, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(issuer, "/")+"/.well-known/openid-configuration", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := oidcClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("oidc discovery: %s", resp.Status)
+	}
+	var d discovery
+	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+		return nil, err
+	}
+	if d.Issuer != issuer {
+		return nil, fmt.Errorf("oidc discovery: the server calls itself %q, not %q", d.Issuer, issuer)
+	}
+	// The refresh token and the login code go to these addresses.
+	for name, u := range map[string]string{"authorization_endpoint": d.AuthorizationEndpoint, "token_endpoint": d.TokenEndpoint} {
+		if err := config.CheckIssuerURL(u); err != nil {
+			return nil, fmt.Errorf("oidc discovery: %s: %w", name, err)
+		}
+	}
+	return &d, nil
+}
+
+// login runs the authorization code flow with PKCE through the browser and a loopback redirect.
+func (c *browserSource) login(ctx context.Context, d *discovery) (*tokenResponse, error) {
+	verifier := randomString(32)
+	challenge := sha256.Sum256([]byte(verifier))
+	state := randomString(16)
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", c.opts.CallbackPort))
+	if err != nil {
+		return nil, fmt.Errorf("login callback on port %d: %w", c.opts.CallbackPort, err)
+	}
+	redirect := fmt.Sprintf("http://127.0.0.1:%d/callback", ln.Addr().(*net.TCPAddr).Port)
+	type result struct {
+		code string
+		err  error
+	}
+	got := make(chan result, 1)
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/callback" {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		// Any page can send the browser here, so a foreign answer does not end the login.
+		if q.Get("state") != state {
+			http.Error(w, "mongoauth: this answer belongs to another login", http.StatusBadRequest)
+			return
+		}
+		var res result
+		switch {
+		case q.Get("error") != "":
+			res.err = fmt.Errorf("login: %s: %s", q.Get("error"), q.Get("error_description"))
+		default:
+			res.code = q.Get("code")
+		}
+		if res.err != nil {
+			http.Error(w, res.err.Error(), http.StatusBadRequest)
+		} else {
+			fmt.Fprintln(w, "mongoauth: logged in. You can close this tab.")
+		}
+		select {
+		case got <- res:
+		default:
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	params := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {c.cfg.ClientID},
+		"redirect_uri":          {redirect},
+		"scope":                 {c.cfg.Scope},
+		"state":                 {state},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
+		"code_challenge_method": {"S256"},
+	}
+	if c.cfg.Resource != "" {
+		params.Set("resource", c.cfg.Resource)
+	}
+	if c.details != "" {
+		params.Set("authorization_details", c.details)
+	}
+	authURL := d.AuthorizationEndpoint + "?" + params.Encode()
+	c.log.Info("log in through your browser", "url", authURL)
+	if err := c.opts.OpenBrowser(authURL); err != nil {
+		c.log.Warn("could not open a browser; open the URL yourself", "error", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	var res result
+	select {
+	case res = <-got:
+	case <-ctx.Done():
+		return nil, errors.New("login: timed out waiting for the browser")
+	}
+	if res.err != nil {
+		return nil, res.err
+	}
+	return c.tokenRequest(ctx, d, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {res.code},
+		"redirect_uri":  {redirect},
+		"code_verifier": {verifier},
+	})
+}
+
+func (c *browserSource) refresh(ctx context.Context, d *discovery, refreshToken string) (*tokenResponse, error) {
+	return c.tokenRequest(ctx, d, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}})
+}
+
+func (c *browserSource) tokenRequest(ctx context.Context, d *discovery, form url.Values) (*tokenResponse, error) {
+	form.Set("client_id", c.cfg.ClientID)
+	if c.cfg.Resource != "" {
+		form.Set("resource", c.cfg.Resource)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := oidcClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var t tokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {
+		return nil, fmt.Errorf("token endpoint: %s", resp.Status)
+	}
+	if t.Error == "invalid_grant" {
+		return nil, fmt.Errorf("%w: %s", errInvalidGrant, t.ErrorDescription)
+	}
+	if t.Error != "" {
+		return nil, fmt.Errorf("token endpoint: %s: %s", t.Error, t.ErrorDescription)
+	}
+	if resp.StatusCode != http.StatusOK || t.AccessToken == "" {
+		return nil, fmt.Errorf("token endpoint: %s without an access token", resp.Status)
+	}
+	return &t, nil
+}
+
+func randomString(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}

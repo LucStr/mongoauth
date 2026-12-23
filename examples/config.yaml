@@ -1,0 +1,41 @@
+# mongoauth serve --config <file>. Every key is listed. A value is its default unless its comment says
+# "required" or "example"; an example value is what a deployment might set, not what mongoauth assumes.
+listen:
+  http: ":8443"          # HTTPS: /v1/connect, /v1/access, /.well-known/mongoauth, /ping
+  health: ":8080"        # GET /healthz, /readyz; "" disables it
+accessHelp: "Ask for access at https://access.example.com."   # example (default none): appended to every no-binding denial
+cliClientId: example-cli         # example (default none): the public client `mongoauth env add` writes into connect.yaml
+
+tls:                                   # required: the certificate the listener presents, reread when it changes
+  certFile: /etc/mongoauth/tls/tls.crt
+  keyFile: /etc/mongoauth/tls/tls.key
+
+oidc:
+  issuer: https://auth.example.com/              # required
+  audience: https://mongodb.example.com          # required
+  allowedClients: [example-cli, example-agent]   # required, non-empty: tokens of any other client are refused
+  usernameClaim: email
+  usernameCaseInsensitive: true
+  groupsClaim: groups
+  groupsPrefix: ""
+  detailsType: mongodb         # authorization_details row type; a token without the claim is refused
+  clientIdClaim: client_id     # falls back to azp
+
+rbac:
+  dir: /etc/mongoauth/rbac     # required: MongoRole / MongoRoleBinding YAML, reread on change
+  reloadInterval: 10s
+
+limits:
+  maxConnectionAge: 12h             # every connection is cut after this; a write one also at its token's exp
+  maxConnectionsPerUser: 200        # open connections per subject
+  maxConnections: 1024              # open connections in total, upgraded ones included; more are closed at once
+  maxPreAuthConnections: 512        # connections that are not admitted yet
+  maxPreAuthConnectionsPerIP: 0     # the same per client address; 0 is off (keep it off behind an address-rewriting load balancer)
+  handshakeTimeout: 10s             # TLS plus request headers, and again for the client's first message
+  preAuthMaxBytes: 65536            # request headers, and separately the client's first message
+
+instances:                          # exactly one
+  - name: main                                        # required
+    uri: mongodb+srv://cluster0-pl-0.abcde.example.com   # required: or mongodb://a.example.com:27017,b.example.com:27017
+    credentialsFile: /etc/mongoauth/credentials/main.json   # required: {"databases": [...], "users": {"read": {"username", "password"}, "write:<db>": {...}}}
+    # caFile: /etc/mongoauth/upstream-ca.pem          # default: system roots

@@ -1,0 +1,7 @@
+/mongoauth
+/dist/
+*.test
+*.out
+node_modules/
+.venv/
+__pycache__/

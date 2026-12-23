@@ -1,0 +1,17 @@
+apiVersion: mongoauth.dev/v1alpha1
+kind: MongoRoleBinding
+metadata:
+  name: viewers
+spec:
+  roleRef: {kind: MongoRole, name: read-everything}
+  subjects:
+    - {kind: Group, name: viewers}
+---
+apiVersion: mongoauth.dev/v1alpha1
+kind: MongoRoleBinding
+metadata:
+  name: alice-orders-write
+spec:
+  roleRef: {kind: MongoRole, name: orders-write}
+  subjects:
+    - {kind: User, name: alice@example.com}

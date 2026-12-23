@@ -1,0 +1,24 @@
+# mongoauth connect: --config, else $MONGOAUTH_CONFIG, else <user config dir>/mongoauth/connect.yaml.
+callbackPort: 8250              # browser login redirect; 0 = any free port
+listeners:                      # each loopback address is one environment and one profile
+  - {listen: "127.0.0.1:27117", env: prod, profile: read}
+  - {listen: "127.0.0.1:27118", env: test, profile: read}
+  - {listen: "127.0.0.1:27119", env: test, profile: "write:orders"}
+environments:
+  prod:
+    server: https://mongoauth.example.com:8443
+    # serverCA: /path/to/ca.pem
+    token:
+      login: browser
+      issuer: https://auth.example.com/
+      clientId: example-cli
+      resource: https://mongodb.example.com
+      # scope defaults to "openid offline_access email groups"; the rows alone pick the access.
+      authorizationDetails:
+        - {type: mongodb, locations: ["https://mongodb.example.com"], identifier: "*", actions: [read]}
+  test:
+    server: https://mongoauth-test.example.com:8443
+    token:                                          # reread on every connection
+      file: /run/secrets/mongodb-token.json
+      field: access_token
+      statusFile: /run/secrets/mongodb-token.status
