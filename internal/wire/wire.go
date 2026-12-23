@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -167,6 +170,34 @@ var (
 	TooManyConnections   = Refusal{365, "TemporarilyUnavailable"}
 )
 
+// ForStatus is the refusal that stands for an HTTP status serve answers before the upgrade.
+func ForStatus(status int) Refusal {
+	switch status {
+	case http.StatusBadRequest:
+		return BadValue
+	case http.StatusUnauthorized:
+		return AuthenticationFailed
+	case http.StatusForbidden:
+		return Unauthorized
+	case http.StatusTooManyRequests:
+		return TooManyConnections
+	}
+	return HostUnreachable
+}
+
+// Reject answers m on conn with a refusal and reads r until the client closes, so that the answer
+// is not lost to a reset from unread input.
+func (m *Message) Reject(conn net.Conn, r io.Reader, refusal Refusal, msg string) {
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(m.Refuse(refusal, msg)); err != nil {
+		return
+	}
+	if c, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = c.CloseWrite()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, 1<<20))
+}
+
 // Refuse frames an ok: 0 answer to m.
 func (m *Message) Refuse(r Refusal, msg string) []byte {
 	doc, err := bson.Marshal(bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: msg}, {Key: "code", Value: r.Code}, {Key: "codeName", Value: r.Name}})
@@ -187,13 +218,26 @@ func frame(responseTo, opcode int32, body []byte) []byte {
 	return append(b, body...)
 }
 
-// CommandError is an ok: 0 answer from MongoDB.
+// CommandError is an ok: 0 answer from MongoDB. The server's text is left out on purpose: it can
+// repeat parts of the command, which must not reach a log.
 type CommandError struct {
-	Code int32
-	Msg  string
+	Command string
+	Code    int32
 }
 
-func (e *CommandError) Error() string { return fmt.Sprintf("%s (code %d)", e.Msg, e.Code) }
+func (e *CommandError) Error() string {
+	return fmt.Sprintf("%s failed with MongoDB error code %d", e.Command, e.Code)
+}
+
+// NodeState reports whether the member refused because it is changing role or stopping, which says
+// nothing about the login.
+func (e *CommandError) NodeState() bool {
+	switch e.Code {
+	case 91, 189, 10107, 11600, 11602, 13435, 13436:
+		return true
+	}
+	return false
+}
 
 // maxReply bounds an answer to one of mongoauth's own commands.
 const maxReply = 4 << 20
@@ -218,8 +262,7 @@ func Run(rw io.ReadWriter, cmd bson.D) (bson.Raw, error) {
 	ok, _ := m.Doc.Lookup("ok").AsFloat64OK()
 	if ok != 1 {
 		code, _ := m.Doc.Lookup("code").AsInt64OK()
-		msg, _ := m.Doc.Lookup("errmsg").StringValueOK()
-		return nil, &CommandError{int32(code), msg}
+		return nil, &CommandError{cmd[0].Key, int32(code)}
 	}
 	return m.Doc, nil
 }

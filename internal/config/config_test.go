@@ -37,7 +37,7 @@ func TestDefaults(t *testing.T) {
 		time.Duration(l.ProfileGrace) != 2*time.Minute || time.Duration(c.RBAC.ReloadInterval) != 10*time.Second {
 		t.Errorf("defaults %+v", c)
 	}
-	if c, err = Load("../../examples/config.yaml"); err != nil {
+	if _, err := Load("../../examples/config.yaml"); err != nil {
 		t.Fatalf("example: %v", err)
 	}
 	if off, err := Load(write(t, "listen: {health: \"\"}\n"+minimal)); err != nil || *off.Listen.Health != "" {
@@ -52,6 +52,10 @@ func TestValidate(t *testing.T) {
 	}{
 		{"unknown key", minimal + "scopes: []\n", "unknown field"},
 		{"no allowed client", strings.Replace(minimal, "[example-agent]", "[]", 1), "oidc.allowedClients"},
+		{"an empty allowed client", strings.Replace(minimal, "[example-agent]", "[example-agent, '']", 1), "without empty entries"},
+		{"plain http issuer", strings.Replace(minimal, "https://auth", "http://auth", 1), "oidc.issuer: http://auth.example.com must use https"},
+		{"issuer on this machine", strings.Replace(minimal, "https://auth.example.com/", "http://127.0.0.1:8000", 1), ""},
+		{"a key of chauth's that has no meaning here", strings.Replace(minimal, "allowedClients:", "requireDetailsClients: [a], allowedClients:", 1), "unknown field"},
 		{"cli client that is not allowed", minimal + "cliClientId: other\n", "must be listed in oidc.allowedClients"},
 		{"two instances", strings.Replace(minimal, "instances: [", "instances: [{name: b}, ", 1), "exactly one entry"},
 		{"negative duration", minimal + "limits: {maxLag: -1s}\n", "limits.maxLag must be positive"},

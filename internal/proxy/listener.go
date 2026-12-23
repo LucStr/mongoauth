@@ -53,14 +53,15 @@ func (l *limiter) take(conn net.Conn) *countedConn {
 
 type countedConn struct {
 	net.Conn
-	l              *limiter
-	ip             string
-	verified, done sync.Once
+	l         *limiter
+	ip        string
+	pre, done sync.Once
 }
 
-// Verified frees the connection's pre-auth slot.
-func (c *countedConn) Verified() {
-	c.verified.Do(func() {
+// admitted frees the connection's pre-auth slot. Only an admitted connection may: a holder could
+// otherwise fill every slot with requests that are refused or never finished.
+func (c *countedConn) admitted() {
+	c.pre.Do(func() {
 		c.l.mu.Lock()
 		defer c.l.mu.Unlock()
 		c.l.preAuth--
@@ -71,7 +72,7 @@ func (c *countedConn) Verified() {
 }
 
 func (c *countedConn) Close() error {
-	c.Verified()
+	c.admitted()
 	c.done.Do(func() {
 		c.l.mu.Lock()
 		defer c.l.mu.Unlock()
@@ -90,8 +91,8 @@ func connContext(ctx context.Context, c net.Conn) context.Context {
 	return context.WithValue(ctx, connKey{}, c)
 }
 
-func verified(ctx context.Context) {
+func admitted(ctx context.Context) {
 	if c, ok := ctx.Value(connKey{}).(*countedConn); ok {
-		c.Verified()
+		c.admitted()
 	}
 }

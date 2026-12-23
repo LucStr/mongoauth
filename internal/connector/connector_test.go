@@ -1,0 +1,141 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/LucStr/mongoauth/internal/wire"
+)
+
+type staticToken string
+
+func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+// hello is a client's first message.
+func hello(t *testing.T) []byte {
+	t.Helper()
+	r, w := net.Pipe()
+	defer r.Close()
+	go func() { _, _ = wire.Run(w, bson.D{{Key: "hello", Value: 1}}); w.Close() }()
+	m, err := wire.ReadMessage(r, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.Raw
+}
+
+// newEnv is an environment whose serve is handler.
+func newEnv(t *testing.T, handler http.HandlerFunc) *Env {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	return &Env{Name: "prod", Server: u, TLS: srv.Client().Transport.(*http.Transport).TLSClientConfig, Tokens: staticToken("t")}
+}
+
+// brokenListener accepts one connection and then fails.
+type brokenListener struct {
+	net.Listener
+	accepted bool
+	fail     chan struct{}
+}
+
+func (l *brokenListener) Accept() (net.Conn, error) {
+	if l.accepted {
+		<-l.fail
+		return nil, errors.New("too many open files")
+	}
+	l.accepted = true
+	return l.Listener.Accept()
+}
+
+// TestServeEnds: a failing Accept and a cancelled context both close the client's and serve's sockets
+// of an open connection instead of waiting for it.
+func TestServeEnds(t *testing.T) {
+	for _, cancelled := range []bool{true, false} {
+		upstream := make(chan net.Conn, 1)
+		e := newEnv(t, func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mongodb\r\n\r\n")
+			upstream <- conn
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		broken := &brokenListener{Listener: ln, fail: make(chan struct{})}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- New(nil, slog.New(slog.DiscardHandler)).Serve(ctx, broken, e, "read") }()
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if _, err := client.Write(hello(t)); err != nil {
+			t.Fatal(err)
+		}
+		up := <-upstream
+		defer up.Close()
+		if cancelled {
+			cancel()
+			time.AfterFunc(50*time.Millisecond, func() { close(broken.fail) })
+		} else {
+			close(broken.fail)
+		}
+		select {
+		case err := <-done:
+			if (err == nil) != cancelled {
+				t.Errorf("cancelled %v: Serve returned %v", cancelled, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("cancelled %v: Serve still waits for the open connection", cancelled)
+		}
+		for name, c := range map[string]net.Conn{"client": client, "serve": up} {
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.Copy(io.Discard, c); err != nil && strings.Contains(err.Error(), "timeout") {
+				t.Errorf("cancelled %v: the %s socket is still open", cancelled, name)
+			}
+		}
+	}
+}
+
+// TestSilentServer: a serve that accepts and never answers is given up while clients still wait.
+func TestSilentServer(t *testing.T) {
+	if dialTimeout >= 5*time.Second {
+		t.Fatalf("dialTimeout %v is not below the 5 s of the printed URIs", dialTimeout)
+	}
+	release := make(chan struct{})
+	e := newEnv(t, func(http.ResponseWriter, *http.Request) { <-release })
+	defer close(release)
+	client, server := net.Pipe()
+	defer client.Close()
+	go New(nil, slog.New(slog.DiscardHandler)).handle(context.Background(), server, e, "read")
+	start := time.Now()
+	if _, err := client.Write(hello(t)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := wire.ReadMessage(client, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.Doc.Lookup("errmsg").StringValueOK(); !strings.Contains(msg, "cannot reach") || time.Since(start) > 5*time.Second {
+		t.Errorf("%q after %v", msg, time.Since(start))
+	}
+}

@@ -29,7 +29,6 @@ import (
 	"github.com/LucStr/mongoauth/internal/token"
 	"github.com/LucStr/mongoauth/internal/topology"
 	"github.com/LucStr/mongoauth/internal/upstream"
-	"github.com/LucStr/mongoauth/internal/wire"
 )
 
 const scope = "github.com/LucStr/mongoauth/internal/proxy"
@@ -57,6 +56,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	ready     bool
+	stopping  bool
 	userConns map[string]int
 }
 
@@ -85,7 +85,14 @@ func New(cfg *config.Config, up *config.Upstream, verifier *token.Verifier, rule
 	}
 	resolver := &upstream.Resolver{Seeds: seeds}
 	s.topo = topology.New(topology.Options{
-		Resolve: resolver.Resolve, Poll: s.prober.Poll, Log: log,
+		Resolve: func(ctx context.Context) ([]string, error) {
+			members, err := resolver.Resolve(ctx)
+			if err == nil {
+				s.prober.Retain(members)
+			}
+			return members, err
+		},
+		Poll: s.prober.Poll, Log: log,
 		Interval: time.Duration(l.PollInterval), Timeout: time.Duration(l.PollTimeout), MaxLag: time.Duration(l.MaxLag),
 	})
 	if err := s.registerGauges(); err != nil {
@@ -145,8 +152,22 @@ func (s *Server) Start() {
 	}
 }
 
+// enter counts a connection for Stop; false once serve is stopping.
+func (s *Server) enter() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
 // Stop cuts every connection, stops the checks and returns once all of them ended.
 func (s *Server) Stop() {
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
 }
@@ -191,15 +212,18 @@ func (s *Server) NewHTTPServer(tlsConfig *tls.Config) *http.Server {
 	tlsConfig.NextProtos = []string{"http/1.1"}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	return &http.Server{
+	timeout := time.Duration(s.cfg.Limits.HandshakeTimeout)
+	hs := &http.Server{
 		Handler: s.Handler(), TLSConfig: tlsConfig, Protocols: protocols, ConnContext: connContext,
-		ReadHeaderTimeout: time.Duration(s.cfg.Limits.HandshakeTimeout),
-		ReadTimeout:       time.Duration(s.cfg.Limits.HandshakeTimeout),
-		IdleTimeout:       time.Minute,
-		MaxHeaderBytes:    s.cfg.Limits.PreAuthMaxBytes,
+		BaseContext: func(net.Listener) context.Context { return s.ctx },
+		// Hijacking clears these, so they bound only the HTTP phase.
+		ReadHeaderTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout,
+		MaxHeaderBytes: s.cfg.Limits.PreAuthMaxBytes,
 		// net/http logs a line per failed TLS handshake; a port scan must not fill the log.
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
+	hs.SetKeepAlivesEnabled(false)
+	return hs
 }
 
 func (s *Server) Handler() http.Handler {
@@ -209,7 +233,7 @@ func (s *Server) Handler() http.Handler {
 			DetailsType: s.cfg.OIDC.DetailsType, CLIClientID: s.cfg.CLIClientID, Databases: s.databases, AccessHelp: s.accessHelp()})
 	})
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Connection", "close")
+		closeAfter(w)
 		_, _ = io.WriteString(w, "Ok.\n")
 	})
 	mux.HandleFunc("GET "+api.AccessPath, s.access)
@@ -220,9 +244,14 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// writeJSON closes the connection after the answer, so nobody holds one without opening a profile.
-func writeJSON(w http.ResponseWriter, status int, v any) {
+// closeAfter ends the connection with this answer, without waiting for the rest of a request body.
+func closeAfter(w http.ResponseWriter) {
 	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	closeAfter(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -230,7 +259,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *Server) accessHelp() string { return strings.Join(strings.Fields(s.cfg.AccessHelp), " ") }
 
-// failure is one refusal: its HTTP status before the upgrade and its MongoDB code after it.
+// failure is one refusal; after the upgrade wire.ForStatus turns its status into a MongoDB code.
 type failure struct {
 	status int
 	msg    string
@@ -247,18 +276,6 @@ func (f *failure) decision() string {
 	return "deny"
 }
 
-func (f *failure) refusal() wire.Refusal {
-	switch f.status {
-	case http.StatusUnauthorized:
-		return wire.AuthenticationFailed
-	case http.StatusForbidden:
-		return wire.Unauthorized
-	case http.StatusServiceUnavailable:
-		return wire.HostUnreachable
-	}
-	return wire.BadValue
-}
-
 func (s *Server) fail(w http.ResponseWriter, f *failure) {
 	if f.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="mongoauth"`)
@@ -266,8 +283,9 @@ func (s *Server) fail(w http.ResponseWriter, f *failure) {
 	writeJSON(w, f.status, api.Error{Error: f.msg})
 }
 
-// authenticate verifies the request's Bearer token and collects what the holder's bindings give.
-func (s *Server) authenticate(r *http.Request, a *attempt) (*grant, *failure) {
+// authenticate verifies the request's Bearer token and collects what the holder's bindings give. The
+// grant is not nil once the token is verified, also next to a failure.
+func (s *Server) authenticate(r *http.Request) (*grant, *failure) {
 	scheme, raw, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !strings.EqualFold(scheme, "Bearer") || raw == "" {
 		return nil, refuse(http.StatusUnauthorized, "send the token as Authorization: Bearer")
@@ -279,14 +297,12 @@ func (s *Server) authenticate(r *http.Request, a *attempt) (*grant, *failure) {
 	if err != nil {
 		return nil, refuse(http.StatusUnauthorized, "%v", err)
 	}
-	verified(r.Context())
 	g := &grant{Claims: claims}
-	a.sub, a.user, a.groups, a.clientID = claims.Subject, claims.Username, claims.Groups, claims.ClientID
 	policy := s.rules.Policy()
 	if policy == nil {
-		return nil, refuse(http.StatusServiceUnavailable, "access rules are not loaded")
+		return g, refuse(http.StatusServiceUnavailable, "access rules are not loaded")
 	}
-	g.bound, a.bindings = policy.Rows(rbac.Who{User: claims.Username, Groups: claims.Groups, FoldUser: s.cfg.OIDC.FoldUsername()})
+	g.bound, g.bindings = policy.Rows(rbac.Who{User: claims.Username, Groups: claims.Groups, FoldUser: s.cfg.OIDC.FoldUsername()})
 	return g, nil
 }
 
@@ -304,7 +320,7 @@ func (s *Server) available(p *profile) *failure {
 // access answers only when every profile the token allows can be opened now: clients take a list
 // as final, so a profile that is missing for the moment must not look like a denied one.
 func (s *Server) access(w http.ResponseWriter, r *http.Request) {
-	g, f := s.authenticate(r, &attempt{})
+	g, f := s.authenticate(r)
 	if f != nil {
 		s.fail(w, f)
 		return
@@ -339,24 +355,24 @@ func (s *Server) release(subject string) {
 	}
 }
 
-// attempt is what one connection logs and records on its span.
+// attempt is what one connection logs and records on its span; grant stays empty without a valid token.
 type attempt struct {
-	sub, user, clientID, profile, node string
-	groups, bindings                   []string
-	upstreamID                         int64
+	grant         *grant
+	profile, node string
+	upstreamID    int64
 }
 
 func (s *Server) begin(parent context.Context) (ctx context.Context, finish func(decision, reason string), a *attempt) {
 	start := time.Now()
 	ctx, span := s.tracer.Start(parent, "mongoauth.connect", trace.WithSpanKind(trace.SpanKindServer))
-	a = &attempt{}
+	a = &attempt{grant: &grant{}}
 	var once sync.Once
 	return ctx, func(decision, reason string) {
 		once.Do(func() {
 			span.SetAttributes(
-				attribute.String("mongoauth.sub", a.sub), attribute.String("mongoauth.user", a.user),
-				attribute.StringSlice("mongoauth.groups", a.groups), attribute.String("mongoauth.client_id", a.clientID),
-				attribute.StringSlice("mongoauth.bindings", a.bindings), attribute.String(ProfileAttribute, a.profile),
+				attribute.String("mongoauth.sub", a.grant.Subject), attribute.String("mongoauth.user", a.grant.Username),
+				attribute.StringSlice("mongoauth.groups", a.grant.Groups), attribute.String("mongoauth.client_id", a.grant.ClientID),
+				attribute.StringSlice("mongoauth.bindings", a.grant.bindings), attribute.String(ProfileAttribute, a.profile),
 				attribute.String("mongoauth.node", a.node), attribute.Int64("mongoauth.upstream_connection_id", a.upstreamID),
 				attribute.String("mongoauth.decision", decision), attribute.String("mongoauth.reason", reason),
 			)
@@ -364,7 +380,7 @@ func (s *Server) begin(parent context.Context) (ctx context.Context, finish func
 				span.SetStatus(codes.Error, reason)
 			}
 			span.End()
-			s.log.InfoContext(ctx, "connect", "sub", a.sub, "user", a.user, "groups", a.groups, "client_id", a.clientID, "bindings", a.bindings,
+			s.log.InfoContext(ctx, "connect", "sub", a.grant.Subject, "user", a.grant.Username, "groups", a.grant.Groups, "client_id", a.grant.ClientID, "bindings", a.grant.bindings,
 				"profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
 				"decision", decision, "reason", reason, "duration_ms", time.Since(start).Milliseconds())
 		})

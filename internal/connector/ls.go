@@ -16,6 +16,9 @@ import (
 	"github.com/LucStr/mongoauth/internal/connect"
 )
 
+// apiTimeout bounds one request of a command, which unlike a client's connection may wait.
+const apiTimeout = 15 * time.Second
+
 // FetchDiscovery reads the discovery of the serve at server, trusting ca instead of the system roots when set.
 func FetchDiscovery(ctx context.Context, ca, server string) (*api.Discovery, error) {
 	roots, err := loadCA(ca)
@@ -23,18 +26,25 @@ func FetchDiscovery(ctx context.Context, ca, server string) (*api.Discovery, err
 		return nil, err
 	}
 	e := &Env{TLS: serverTLS(roots)}
-	var d api.Discovery
-	return &d, e.getJSON(ctx, strings.TrimSuffix(server, "/")+api.DiscoveryPath, "", &d)
+	d := &api.Discovery{}
+	if err := e.getJSON(ctx, strings.TrimSuffix(server, "/")+api.DiscoveryPath, "", d); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
-// Access lists the profiles this environment's token may open.
+// Access lists the profiles this environment's token may open. Only a person runs it, once, so it
+// may open the browser to log in.
 func (e *Env) Access(ctx context.Context) ([]string, error) {
-	tok, err := e.token(ctx)
+	tok, err := e.Tokens.Token(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var a api.Access
-	return a.Profiles, e.getJSON(ctx, e.Server.String()+api.AccessPath, tok, &a)
+	if err := e.getJSON(ctx, e.Server.String()+api.AccessPath, tok, &a); err != nil {
+		return nil, err
+	}
+	return a.Profiles, nil
 }
 
 // PrintAccess writes the profiles each environment's token may open, with the local URI of those a
@@ -79,7 +89,7 @@ func (c *Connector) PrintAccess(ctx context.Context, out, errOut io.Writer, name
 }
 
 func (e *Env) getJSON(ctx context.Context, url, bearer string, v any) error {
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -88,7 +98,7 @@ func (e *Env) getJSON(ctx context.Context, url, bearer string, v any) error {
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: e.TLS, DisableKeepAlives: true}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.TLS, DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

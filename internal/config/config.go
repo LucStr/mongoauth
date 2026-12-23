@@ -67,8 +67,6 @@ type OIDC struct {
 	ClientIDClaim string `json:"clientIdClaim"`
 	// AllowedClients are the clients whose tokens are accepted; at least one is required.
 	AllowedClients []string `json:"allowedClients"`
-	// RequireDetailsClients is accepted so chauth's oidc block fits; every client must send details here.
-	RequireDetailsClients []string `json:"requireDetailsClients"`
 }
 
 type Limits struct {
@@ -102,9 +100,8 @@ type Instance struct {
 	URI string `json:"uri"`
 	// CredentialsFile is the JSON document read by ReadCredentials.
 	CredentialsFile string `json:"credentialsFile"`
-	// TLSMode is verify-full (default) or verify-ca, which skips only the host name check.
-	TLSMode string `json:"tlsMode"`
-	CAFile  string `json:"caFile"`
+	// CAFile is a PEM file to trust instead of the system roots.
+	CAFile string `json:"caFile"`
 }
 
 // Duration accepts Go duration strings such as "12h".
@@ -180,9 +177,6 @@ func (c *Config) ApplyDefaults() {
 	setDefault(&l.CheckInterval, Duration(10*time.Minute))
 	setDefault(&l.CheckRetry, Duration(time.Second))
 	setDefault(&l.ProfileGrace, Duration(2*time.Minute))
-	for i := range c.Instances {
-		setDefault(&c.Instances[i].TLSMode, "verify-full")
-	}
 }
 
 func (c *Config) Validate() error {
@@ -194,8 +188,14 @@ func (c *Config) Validate() error {
 			add("%s is required", f.name)
 		}
 	}
-	if len(c.OIDC.AllowedClients) == 0 {
-		add("oidc.allowedClients must list the clients whose tokens mongoauth accepts")
+	if c.OIDC.Issuer != "" {
+		if err := CheckIssuerURL(c.OIDC.Issuer); err != nil {
+			add("oidc.issuer: %w", err)
+		}
+	}
+	// A token without a client claim has the client "", which an empty entry would allow.
+	if len(c.OIDC.AllowedClients) == 0 || slices.Contains(c.OIDC.AllowedClients, "") {
+		add("oidc.allowedClients must list the clients whose tokens mongoauth accepts, without empty entries")
 	}
 	if c.CLIClientID != "" && !slices.Contains(c.OIDC.AllowedClients, c.CLIClientID) {
 		add("cliClientId %q must be listed in oidc.allowedClients", c.CLIClientID)
@@ -230,9 +230,6 @@ func (c *Config) Validate() error {
 	}
 	if in.CredentialsFile == "" {
 		add("instances[0].credentialsFile is required")
-	}
-	if in.TLSMode != "verify-full" && in.TLSMode != "verify-ca" {
-		add("instances[0].tlsMode must be verify-full or verify-ca, got %s", in.TLSMode)
 	}
 	if _, err := in.Seeds(); err != nil {
 		add("instances[0].uri: %w", err)
@@ -273,6 +270,19 @@ func (in Instance) Seeds() (Seeds, error) {
 		}
 	}
 	return Seeds{Hosts: list}, nil
+}
+
+// CheckIssuerURL wants https for an address of the token issuer; plain http only on this machine.
+func CheckIssuerURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("must be an https:// URL")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Scheme == "https" || u.Scheme == "http" && ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("%s://%s must use https", u.Scheme, u.Host)
 }
 
 type Credentials struct {
@@ -323,21 +333,6 @@ func (in Instance) TLSConfig() (*tls.Config, error) {
 		cfg.RootCAs = x509.NewCertPool()
 		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("%s holds no PEM certificate", in.CAFile)
-		}
-	}
-	if in.TLSMode == "verify-ca" {
-		roots := cfg.RootCAs
-		cfg.InsecureSkipVerify = true
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return errors.New("upstream sent no certificate")
-			}
-			inter := x509.NewCertPool()
-			for _, c := range cs.PeerCertificates[1:] {
-				inter.AddCert(c)
-			}
-			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter})
-			return err
 		}
 	}
 	return cfg, nil

@@ -15,8 +15,8 @@ try {
   } else if (action === "transaction") {
     await client.withSession((session) =>
       session.withTransaction(async () => {
-        await db.collection("node").insertOne({ n: 1 }, { session });
-        await db.collection("node").insertOne({ n: 2 }, { session });
+        await db.collection("node_tx").insertOne({ n: 1 }, { session });
+        await db.collection("node_tx").insertOne({ n: 2 }, { session });
       }),
     );
     console.log("committed");

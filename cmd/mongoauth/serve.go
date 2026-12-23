@@ -64,13 +64,15 @@ func runServe(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var background sync.WaitGroup
+	defer background.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go verifier.Start(ctx, log)
-	go rules.WatchDir(ctx, cfg.RBAC.Dir, time.Duration(cfg.RBAC.ReloadInterval))
+	background.Go(func() { verifier.Start(ctx, log) })
+	background.Go(func() { rules.WatchDir(ctx, cfg.RBAC.Dir, time.Duration(cfg.RBAC.ReloadInterval)) })
 	srv.Start()
 	if addr := *cfg.Listen.Health; addr != "" {
-		go serveHealth(ctx, addr, srv, rules, log)
+		background.Go(func() { serveHealth(ctx, addr, srv, rules, log) })
 	}
 	hs := srv.NewHTTPServer(&tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12})
 	served := make(chan error, 1)
@@ -108,7 +110,9 @@ func serveHealth(ctx context.Context, addr string, srv *proxy.Server, rules *rba
 				st.RejectedAt.Format(time.RFC3339), st.LoadedAt.Format(time.RFC3339), st.Rejected)
 		}
 	})
-	hs := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	const timeout = 5 * time.Second
+	hs := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout, MaxHeaderBytes: 16 << 10}
+	hs.SetKeepAlivesEnabled(false)
 	defer context.AfterFunc(ctx, func() { _ = hs.Close() })()
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("health server", "error", err)

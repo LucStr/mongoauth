@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LucStr/mongoauth/internal/config"
 )
 
 // loginMu lets one browser login hold the callback port at a time, so a second environment's
@@ -24,6 +26,7 @@ var loginMu sync.Mutex
 var oidcClient = &http.Client{Timeout: 30 * time.Second}
 
 type discovery struct {
+	Issuer                string `json:"issuer"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 }
@@ -53,8 +56,14 @@ func discover(ctx context.Context, issuer string) (*discovery, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
 		return nil, err
 	}
-	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" {
-		return nil, errors.New("oidc discovery: missing authorization or token endpoint")
+	if d.Issuer != issuer {
+		return nil, fmt.Errorf("oidc discovery: the server calls itself %q, not %q", d.Issuer, issuer)
+	}
+	// The refresh token and the login code go to these addresses.
+	for name, u := range map[string]string{"authorization_endpoint": d.AuthorizationEndpoint, "token_endpoint": d.TokenEndpoint} {
+		if err := config.CheckIssuerURL(u); err != nil {
+			return nil, fmt.Errorf("oidc discovery: %s: %w", name, err)
+		}
 	}
 	return &d, nil
 }

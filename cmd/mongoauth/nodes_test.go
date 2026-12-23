@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/mongotest"
 )
 
@@ -59,99 +59,74 @@ func readSlowly(ctx context.Context, c *mongo.Client) (failed int, first error) 
 	return failed, first
 }
 
-// TestSlowCursors: with every connection of a pool on one pinned secondary no cursor is lost. The
-// control sends each connection to another member and must lose some, or the test proves nothing.
+// TestSlowCursors: every connection of a pool reaches one member, so no cursor is lost.
 func TestSlowCursors(t *testing.T) {
 	ctx := testContext(t)
 	p := startServe(t, nil)
 	uri := p.startConnect(t, listener{profile: "read", token: shared.Issuer.Token(mongotest.Claims{})})[0]
 	if failed, err := readSlowly(ctx, client(t, uri)); failed > 0 {
-		t.Errorf("%d of 24 cursors failed on the pinned secondary: %v", failed, err)
+		t.Errorf("%d of 24 cursors failed: %v", failed, err)
 	}
-
-	primary, err := shared.Primary(ctx)
-	if err != nil {
-		t.Fatal(err)
+	nodes := map[any]int{}
+	for _, l := range p.log.lines("connect") {
+		nodes[l["node"]]++
 	}
-	secondaries := slices.DeleteFunc(slices.Clone(shared.Members), func(m string) bool { return m == primary })
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	total := 0
+	for _, n := range nodes {
+		total += n
 	}
-	defer ln.Close()
-	go func() {
-		for i := 0; ; i++ {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				up, err := tls.Dial("tcp", secondaries[i%2], shared.ClientTLS())
-				if err != nil {
-					return
-				}
-				defer up.Close()
-				go func() { _, _ = io.Copy(up, conn); up.Close() }()
-				_, _ = io.Copy(conn, up)
-			}()
-		}
-	}()
-	control := client(t, "mongodb://mongoauth-read:example-read-password@"+ln.Addr().String()+"/?directConnection=true&maxPoolSize=10")
-	if failed, _ := readSlowly(ctx, control); failed == 0 {
-		t.Error("control: no cursor failed with connections spread over two secondaries")
+	if len(nodes) != 1 || total < 5 {
+		t.Errorf("connections per node %v, want a pool on one node", nodes)
 	}
 }
 
-// TestStepDown: a write connection never outlives its member's primary role, writes come back on
-// the new primary, and reads are never served by a primary for longer than a poll takes to see it.
-func TestStepDown(t *testing.T) {
+// TestElectedPin: when the pinned secondary is elected primary, its read connections are cut and
+// reads move, writes move to it, and no profile counts as failed because nodes changed roles.
+func TestElectedPin(t *testing.T) {
 	ctx := testContext(t)
 	p := startServe(t, nil)
-	uris := p.startConnect(t, listener{profile: "write:orders", token: shared.Issuer.Token(mongotest.Claims{Rows: everything()})},
-		listener{profile: "read", token: shared.Issuer.Token(mongotest.Claims{Rows: everything()})})
+	tok := shared.Issuer.Token(mongotest.Claims{Rows: everything()})
+	uris := p.startConnect(t, listener{profile: "write:orders", token: tok}, listener{profile: "read", token: tok})
 	writer, reader := client(t, uris[0]), client(t, uris[1])
 	insert := func() error {
 		_, err := writer.Database("orders").Collection("stepdown").InsertOne(ctx, bson.D{})
 		return err
 	}
-	// Twice, so that the pinned secondary becomes primary at least once with three members and two moves.
-	for range 2 {
-		if err := insert(); err != nil {
-			t.Fatal(err)
-		}
-		old, isPrimary, err := node(ctx, writer)
-		if err != nil || !isPrimary {
-			t.Fatalf("writer on %s, primary %v, err %v", old, isPrimary, err)
-		}
-		_ = shared.Admin(ctx, bson.D{{Key: "replSetStepDown", Value: 20}, {Key: "secondaryCatchUpPeriodSecs", Value: 5}, {Key: "force", Value: true}})
-		waitFor(t, 30*time.Second, "writes on the new primary", func() bool {
-			at, isPrimary, err := node(ctx, writer)
-			return err == nil && isPrimary && at != old && insert() == nil
-		})
-		waitFor(t, 10*time.Second, "reads on a secondary", func() bool {
-			_, isPrimary, err := node(ctx, reader)
-			return err == nil && !isPrimary
-		})
-		for range 20 {
-			if at, isPrimary, err := node(ctx, reader); err == nil && isPrimary {
-				t.Fatalf("read served by the primary %s", at)
-			}
-		}
-		if failed, err := readSlowly(ctx, reader); failed > 0 {
-			t.Fatalf("%d cursors failed after the step-down: %v", failed, err)
-		}
-		// The old primary may not stand for election again before its 20 s are over.
-		_ = shared.Admin(ctx, bson.D{{Key: "ping", Value: 1}})
+	if err := insert(); err != nil {
+		t.Fatal(err)
 	}
-	cut := 0
-	for _, d := range p.log.lines("disconnect") {
-		if strings.Contains(d["reason"].(string), "node is no longer primary") || d["reason"] == "another node became primary" || d["reason"] == "upstream closed" {
-			cut++
-		}
+	pinned, _, err := node(ctx, reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cut == 0 {
-		t.Error("no connection was cut by a step-down")
+	direct, err := shared.Direct(pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = direct.Disconnect(context.Background()) }()
+	waitFor(t, 30*time.Second, "the pinned secondary to be elected", func() bool {
+		_ = direct.Database("admin").RunCommand(ctx, bson.D{{Key: "replSetStepUp", Value: 1}}).Err()
+		_, isPrimary, err := node(ctx, direct)
+		return err == nil && isPrimary
+	})
+	waitFor(t, 30*time.Second, "writes on the new primary", func() bool {
+		at, isPrimary, err := node(ctx, writer)
+		return err == nil && isPrimary && at == pinned && insert() == nil
+	})
+	waitFor(t, 10*time.Second, "reads on another secondary", func() bool {
+		at, isPrimary, err := node(ctx, reader)
+		return err == nil && !isPrimary && at != pinned
+	})
+	if failed, err := readSlowly(ctx, reader); failed > 0 {
+		t.Errorf("%d cursors failed after the election: %v", failed, err)
+	}
+	if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
+		return d["profile"] == "read" && d["node"] == pinned && d["reason"] == "node is no longer secondary"
+	}) {
+		t.Error("no read connection was cut because the pinned node was elected")
+	}
+	if lines := p.log.lines("profile refused"); len(lines) > 0 {
+		t.Errorf("a role change counted as a failed check: %v", lines)
 	}
 }
 
@@ -188,6 +163,9 @@ func TestFrozenSecondary(t *testing.T) {
 		return d["node"] == pinned && d["reason"] == "node is lagging or not answering"
 	}) {
 		t.Error("no connection to the frozen member was cut")
+	}
+	if lines := p.log.lines("profile refused"); len(lines) > 0 {
+		t.Errorf("a member that does not answer counted as a failed check: %v", lines)
 	}
 	thaw()
 	if err := shared.Synced(ctx); err != nil {
@@ -237,5 +215,97 @@ func TestExpiry(t *testing.T) {
 	}
 	if !slices.Contains(reasons, "token expired") {
 		t.Errorf("write connections ended with %v, want token expired", reasons)
+	}
+}
+
+// slowMember forwards to a member; while delay is set, each chunk of the member's answers waits.
+func slowMember(t *testing.T, member string, delay *atomic.Int64) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				up, err := net.Dial("tcp", member)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, conn); up.Close() }()
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := up.Read(buf)
+					if err != nil {
+						return
+					}
+					time.Sleep(time.Duration(delay.Load()))
+					if _, err := conn.Write(buf[:n]); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return "localhost:" + port(ln.Addr().String())
+}
+
+// TestExpiryDuringLogin: a token that expires while serve logs in opens nothing, and a write the
+// client sent along with its hello never reaches MongoDB.
+func TestExpiryDuringLogin(t *testing.T) {
+	ctx := testContext(t)
+	var delay atomic.Int64
+	p := startServe(t, func(c *config.Config) bool {
+		var members []string
+		for _, m := range shared.Members {
+			members = append(members, slowMember(t, m, &delay))
+		}
+		c.Instances[0].URI = "mongodb://" + strings.Join(members, ",")
+		c.Limits.PollTimeout = config.Duration(10 * time.Second)
+		return true
+	})
+	attempt := func(marker string, expires time.Duration) (bson.Raw, error) {
+		c, status, body := dialServe(t, p, "write:orders", shared.Issuer.Token(mongotest.Claims{Rows: everything(), Expiry: time.Now().Add(expires)}))
+		if c == nil {
+			t.Fatal(status, body)
+		}
+		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+		_, _ = c.Write(append(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}),
+			opMsg(2, bson.D{{Key: "insert", Value: "buffered"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: marker}}}}, {Key: "$db", Value: "orders"}})...))
+		doc, err := c.answer(1)
+		if err == nil && doc.Lookup("ok").AsFloat64() == 1 {
+			_, err = c.answer(2)
+		}
+		return doc, err
+	}
+	written := func(marker string) bool {
+		n, err := shared.Root.Database("orders").Collection("buffered").CountDocuments(ctx, bson.D{{Key: "_id", Value: marker}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	if doc, err := attempt("in time", time.Minute); err != nil || !written("in time") {
+		t.Fatalf("with a fresh token the buffered write must work, or this test proves nothing: %v %v", doc, err)
+	}
+	delay.Store(int64(800 * time.Millisecond))
+	doc, err := attempt("too late", 3*time.Second)
+	delay.Store(0)
+	if err == nil && (doc.Lookup("ok").AsFloat64() == 1 || !strings.Contains(doc.Lookup("errmsg").StringValue(), "token expired during the login")) {
+		t.Errorf("answer %v, want a refusal", doc)
+	}
+	time.Sleep(2 * time.Second)
+	if written("too late") {
+		t.Error("the write reached MongoDB after its token expired")
+	}
+	if !slices.ContainsFunc(p.log.lines("connect"), func(l map[string]any) bool { return l["reason"] == "token expired during the login" }) {
+		t.Error("the log does not say that the token expired during the login")
 	}
 }

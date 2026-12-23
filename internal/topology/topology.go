@@ -56,6 +56,9 @@ type Topology struct {
 	bad      map[string]int
 	role     map[string]Role
 	selected map[Role]string
+	// election is the highest election id seen. A primary with a lower one was replaced, even when its
+	// successor is not answering now.
+	election string
 	links    map[*link]bool
 }
 
@@ -83,8 +86,8 @@ func (t *Topology) Run(ctx context.Context) {
 	}
 }
 
-// round polls the known members while the list for the next round is looked up, so a slow lookup
-// never delays noticing a role change.
+// round polls the known members while the list for the next round is looked up. Both are bounded by
+// Timeout, so a slow lookup adds nothing to the time a role change takes to be seen.
 func (t *Topology) round(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Go(func() { t.resolve(ctx) })
@@ -183,13 +186,22 @@ func (t *Topology) apply(members []string, seen map[string]Observation) {
 		}
 	}
 
+	for _, o := range seen {
+		if o.Role == Primary {
+			t.election = max(t.election, o.ElectionID)
+		}
+	}
+	current := func(addr string) bool {
+		o, ok := seen[addr]
+		return ok && o.Role == Primary && o.ElectionID == t.election
+	}
 	primary := t.selected[Primary]
 	if o, ok := seen[primary]; ok && o.Role != Primary {
 		cuts = append(cuts, t.move(Primary, "", "node is no longer primary")...)
 		primary = ""
 	}
 	for _, addr := range members {
-		if o, ok := seen[addr]; ok && o.Role == Primary && addr != primary && (seen[primary].Role != Primary || o.ElectionID > seen[primary].ElectionID) {
+		if current(addr) && !current(primary) {
 			primary = addr
 		}
 	}

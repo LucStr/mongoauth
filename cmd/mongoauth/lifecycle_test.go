@@ -79,11 +79,11 @@ func TestReadiness(t *testing.T) {
 		fix        bson.D
 		open, says string
 	}{
-		{"wrong password", password("another"), password("example-write-orders-password"), noWriter, "Authentication failed"},
+		{"wrong password", password("another"), password("example-write-orders-password"), noWriter, "saslContinue failed with MongoDB error code 18"},
 		{"reader with one more role", roles("mongoauth-read", append(slices.Clone(reader), on("clusterMonitor", "admin"))...), roles("mongoauth-read", reader...), noReader, "too much: clusterMonitor on admin"},
 		{"reader that may write", roles("mongoauth-read", on("readWrite", "catalog"), reader[0], reader[1]), roles("mongoauth-read", reader...), noReader, "too much: readWrite on catalog"},
 		{"reader without a database", roles("mongoauth-read", reader[0]), roles("mongoauth-read", reader...), noReader, "missing: read on orders"},
-		{"writer with a second database", roles("mongoauth-write-orders", writer, on("read", "catalog")), roles("mongoauth-write-orders", writer), noWriter, "privileges on"},
+		{"writer with a second database", roles("mongoauth-write-orders", writer, on("read", "catalog")), roles("mongoauth-write-orders", writer), noWriter, "privileges on more than database orders"},
 		{"writer with one more action", actions(append(slices.Clone(exact), "dropCollection")...), actions(exact...), noWriter, "too much: dropCollection"},
 		{"writer without an action", actions(exact[1:]...), actions(exact...), noWriter, "missing: find"},
 	}
@@ -136,12 +136,37 @@ func TestReadiness(t *testing.T) {
 	})
 	t.Run("a profile breaks while serving", func(t *testing.T) {
 		p := startServe(t, nil)
+		tok := shared.Issuer.Token(mongotest.Claims{Rows: everything()})
+		open := map[string]*rawClient{}
+		for _, profile := range []string{"write:orders", "read"} {
+			c, _, _ := dialServe(t, p, profile, tok)
+			_, _ = c.Write(opMsg(1, bson.D{{Key: "hello", Value: 1}, {Key: "$db", Value: "admin"}}))
+			if _, err := c.answer(1); err != nil {
+				t.Fatal(err)
+			}
+			open[profile] = c
+		}
 		admin(t, password("another"))
 		defer admin(t, password("example-write-orders-password"))
 		waitFor(t, 10*time.Second, "the profile to be refused", func() bool { return p.profiles(t) == noWriter })
 		var refused api.Error
 		if status := p.get(t, api.ConnectPath+"?profile=write:orders", shared.Issuer.Token(mongotest.Claims{Rows: everything()}), &refused); status != http.StatusServiceUnavailable || !strings.Contains(refused.Error, "has not passed its check") {
 			t.Errorf("%d %q", status, refused.Error)
+		}
+		if _, err := open["write:orders"].answer(2); err == nil || strings.Contains(err.Error(), "timeout") {
+			t.Errorf("the failed profile's open connection: %v, want it cut", err)
+		}
+		if !slices.ContainsFunc(p.log.lines("disconnect"), func(d map[string]any) bool {
+			return d["profile"] == "write:orders" && d["reason"] == "the profile failed its check"
+		}) {
+			t.Error("no connection was logged as cut by the check")
+		}
+		_, _ = open["read"].Write(opMsg(3, bson.D{{Key: "ping", Value: 1}, {Key: "$db", Value: "admin"}}))
+		if _, err := open["read"].answer(3); err != nil {
+			t.Errorf("another profile's connection: %v", err)
+		}
+		if strings.Contains(p.log.String(), "Authentication failed") {
+			t.Error("the server's error text is in the log")
 		}
 		if code := p.readyz(); code != http.StatusOK {
 			t.Errorf("readyz %d, want a running process to stay ready", code)

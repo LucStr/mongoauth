@@ -22,7 +22,8 @@ import (
 // grant is a verified token and the rows its holder's bindings give.
 type grant struct {
 	token.Claims
-	bound []rar.Row
+	bound    []rar.Row
+	bindings []string
 }
 
 // decide returns the profile named by the request if the token's holder may open it now.
@@ -56,7 +57,10 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 		finish(f.decision(), f.msg)
 		s.fail(w, f)
 	}
-	g, f := s.authenticate(r, a)
+	g, f := s.authenticate(r)
+	if g != nil {
+		a.grant = g
+	}
 	if f != nil {
 		fail(f)
 		return
@@ -78,8 +82,12 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release(g.Subject)
 	// Counted before the hijack: from then on http.Server.Shutdown no longer waits for this handler.
-	s.wg.Add(1)
+	if !s.enter() {
+		fail(refuse(http.StatusServiceUnavailable, "serve is stopping; try again"))
+		return
+	}
 	defer s.wg.Done()
+	admitted(r.Context())
 	conn, buf, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		fail(refuse(http.StatusInternalServerError, "this connection cannot be upgraded"))
@@ -96,7 +104,9 @@ const upgraded = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpg
 // serve answers the client's hello with the member's and copies bytes until one side ends or is cut.
 func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *profile, g *grant, a *attempt, finish func(decision, reason string)) {
 	start := time.Now()
-	_ = conn.SetDeadline(start.Add(time.Duration(s.cfg.Limits.HandshakeTimeout)))
+	end := s.expiry(p, g, start)
+	within := func(d time.Duration) time.Time { return earlier(time.Now().Add(d), end.at) }
+	_ = conn.SetDeadline(within(time.Duration(s.cfg.Limits.HandshakeTimeout)))
 	if _, err := io.WriteString(conn, upgraded); err != nil {
 		finish("error", "client closed before the upgrade")
 		return
@@ -105,12 +115,11 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *
 	fail := func(f *failure, reason string) {
 		finish(f.decision(), reason)
 		if first != nil {
-			refuseMessage(conn, br, first.Refuse(f.refusal(), f.msg))
+			first.Reject(conn, br, wire.ForStatus(f.status), f.msg)
 		}
 	}
 	if err != nil {
-		f := refuse(http.StatusBadRequest, "%v", err)
-		fail(f, "first message: "+err.Error())
+		fail(refuse(http.StatusBadRequest, "%v", err), "first message: "+err.Error())
 		return
 	}
 	if _, ok := first.Hello(); !ok {
@@ -118,10 +127,19 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *
 		fail(f, f.msg)
 		return
 	}
-	upCtx, cancel := context.WithCancel(ctx)
+	upCtx, cancel := context.WithDeadline(ctx, end.at)
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
 	up, err := s.open(upCtx, p, wire.UpstreamHello(g.Username, first.Doc))
+	if up != nil {
+		defer up.Close()
+		a.node, a.upstreamID = up.node, up.id
+	}
+	// Commands sent along with the hello wait in br; none may follow an expired token upstream.
+	if !time.Now().Before(end.at) {
+		fail(refuse(http.StatusUnauthorized, "%s during the login", end.reason), end.reason+" during the login")
+		return
+	}
 	if err != nil {
 		// The reason may name members and upstream state, so only the ones meant for clients are shown.
 		shown := errors.New("the upstream connection failed; try again")
@@ -133,31 +151,50 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, br *bufio.Reader, p *
 		fail(refuse(http.StatusServiceUnavailable, "%v", shown), err.Error())
 		return
 	}
-	defer up.Close()
-	a.node, a.upstreamID = up.node, up.id
-	cut := make(chan string, 1)
-	leave, err := s.topo.Join(p.role, up.node, func(reason string) { cut <- reason })
+	// The profile and the topology may both cut; the first reason counts and neither may block.
+	cuts := make(chan string, 1)
+	cut := func(reason string) {
+		select {
+		case cuts <- reason:
+		default:
+		}
+	}
+	leaveProfile, err := p.join(cut)
 	if err != nil {
 		fail(refuse(http.StatusServiceUnavailable, "%v", err), err.Error())
 		return
 	}
-	defer leave()
+	defer leaveProfile()
+	leaveNode, err := s.topo.Join(p.role, up.node, cut)
+	if err != nil {
+		fail(refuse(http.StatusServiceUnavailable, "%v", err), err.Error())
+		return
+	}
+	defer leaveNode()
 	reply, err := first.ClientReply(up.hello)
 	if err != nil {
 		fail(refuse(http.StatusServiceUnavailable, "the upstream answered with an unreadable hello"), err.Error())
 		return
 	}
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(s.cfg.Limits.HandshakeTimeout)))
+	_ = conn.SetDeadline(within(time.Duration(s.cfg.Limits.HandshakeTimeout)))
 	if _, err := conn.Write(reply); err != nil {
 		finish("error", "client closed during the login")
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
-	_ = up.SetDeadline(time.Time{})
+	// The sockets themselves end at the cutoff, so no byte is copied after it however late a timer runs.
+	_ = conn.SetDeadline(end.at)
+	_ = up.SetDeadline(end.at)
 	finish("allow", "")
-	in, out, reason := s.splice(conn, br, up, s.expiry(p, g, start), cut)
-	s.log.InfoContext(ctx, "disconnect", "sub", a.sub, "user", a.user, "profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
+	in, out, reason := s.splice(conn, br, up, end, cuts)
+	s.log.InfoContext(ctx, "disconnect", "sub", g.Subject, "user", g.Username, "profile", a.profile, "node", a.node, "upstream_connection_id", a.upstreamID,
 		"reason", reason, "duration_ms", time.Since(start).Milliseconds(), "bytes_in", in, "bytes_out", out)
+}
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 type expiry struct {
@@ -174,9 +211,9 @@ func (s *Server) expiry(p *profile, g *grant, start time.Time) expiry {
 	return e
 }
 
-// splice copies both ways until a side closes, end comes, the member is cut or serve stops, then
+// splice copies both ways until a side closes, end comes, the connection is cut or serve stops, then
 // closes both sockets: mongod ends a running read when its client's socket closes.
-func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end expiry, cut <-chan string) (in, out int64, reason string) {
+func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end expiry, cuts <-chan string) (in, out int64, reason string) {
 	done := make(chan string, 2)
 	go func() {
 		in, _ = io.Copy(up, clientR)
@@ -192,9 +229,13 @@ func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end exp
 	select {
 	case reason = <-done:
 		pending--
+		// The sockets' own deadline ends a copy at the same moment as the timer.
+		if !time.Now().Before(end.at) {
+			reason = end.reason
+		}
 	case <-timer.C:
 		reason = end.reason
-	case reason = <-cut:
+	case reason = <-cuts:
 	case <-s.ctx.Done():
 		reason = "shutdown"
 	}
@@ -204,17 +245,4 @@ func (s *Server) splice(client net.Conn, clientR io.Reader, up net.Conn, end exp
 		<-done
 	}
 	return in, out, reason
-}
-
-// refuseMessage sends msg and reads until the client closes, so the answer is not lost to a reset
-// from unread input.
-func refuseMessage(conn net.Conn, r io.Reader, msg []byte) {
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write(msg); err != nil {
-		return
-	}
-	if c, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = c.CloseWrite()
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(r, 1<<20))
 }

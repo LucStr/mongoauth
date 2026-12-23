@@ -15,8 +15,8 @@ try:
         print("acknowledged" if done.acknowledged else "lost")
     elif action == "transaction":
         with client.start_session() as session, session.start_transaction():
-            client.orders.pymongo.insert_one({"n": 1}, session=session)
-            client.orders.pymongo.insert_one({"n": 2}, session=session)
+            client.orders.pymongo_tx.insert_one({"n": 1}, session=session)
+            client.orders.pymongo_tx.insert_one({"n": 2}, session=session)
         print("committed")
     else:
         client.admin.command("ping")

@@ -218,6 +218,40 @@ func TestConnectionLimits(t *testing.T) {
 		}
 	}
 	time.Sleep(2 * time.Second)
+	// A verified token alone frees no slot, and a request whose body never comes ends with its answer.
+	for i := range 6 {
+		if i == 3 {
+			time.Sleep(time.Second) // net/http lingers 500 ms after an answer that left a body unread
+		}
+		conn, err := tls.Dial("tcp", p.addr, shared.ClientTLS())
+		if err != nil {
+			t.Fatalf("request %d: %v", i+1, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		_, _ = io.WriteString(conn, "GET "+api.AccessPath+" HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "+tok+"\r\nContent-Length: 100000\r\n\r\n")
+		if b, err := io.ReadAll(conn); !strings.Contains(string(b), `{"profiles":["read"]}`) || err != nil && strings.Contains(err.Error(), "timeout") {
+			t.Errorf("request %d with an unsent body: %v, %q", i+1, err, b)
+		}
+	}
+	time.Sleep(time.Second)
+	var held []net.Conn
+	for range 4 {
+		conn, err := tls.Dial("tcp", p.addr, shared.ClientTLS())
+		if err != nil {
+			break
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "GET "+api.AccessPath+" HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "+tok+"\r\n")
+		held = append(held, conn)
+	}
+	if len(held) != 3 {
+		t.Errorf("%d unfinished requests with a token were held, want the pre-auth limit of 3", len(held))
+	}
+	for _, conn := range held {
+		conn.Close()
+	}
+	time.Sleep(200 * time.Millisecond)
 	conf := shared.ClientTLS()
 	conf.NextProtos = []string{"h2", "http/1.1"}
 	h2, err := tls.Dial("tcp", p.addr, conf)

@@ -102,10 +102,17 @@ func TestValidate(t *testing.T) {
 		{"no token source", func(f *File) { f.Environments["prod"].Token = TokenConfig{} }, "token needs login: browser or a file"},
 		{"listener of an unknown env", func(f *File) { f.Listeners[0].Env = "x" }, `no environment "x"`},
 		{"write listener", func(f *File) { f.Listeners[0].Profile = "write:orders" }, ""},
+		{"MongoDB's own port", func(f *File) { f.Listeners[0].Listen = "127.0.0.1:27017" }, "must not use port 27017"},
+		{"a name for this machine", func(f *File) { f.Listeners[0].Listen = "localhost:27117" }, "must be a loopback IP address"},
+		{"any port", func(f *File) { f.Listeners[0].Listen = "127.0.0.1:0" }, "must be a loopback IP address"},
+		{"IPv6", func(f *File) { f.Listeners[0].Listen = "[::1]:27117" }, ""},
+		{"plain http issuer", func(f *File) {
+			f.Environments["prod"].Token = TokenConfig{Login: "browser", Issuer: "http://auth.example.com", ClientID: "c", AuthorizationDetails: details}
+		}, "token.issuer: http://auth.example.com must use https"},
 		{"listener without a profile", func(f *File) { f.Listeners[0].Profile = "" }, "must be read or write:<database>"},
-		{"every interface", func(f *File) { f.Listeners[0].Listen = "0.0.0.0:27117" }, "must be a loopback host:port"},
-		{"no host", func(f *File) { f.Listeners[0].Listen = ":27117" }, "must be a loopback host:port"},
-		{"another host", func(f *File) { f.Listeners[0].Listen = "example.com:27117" }, "must be a loopback host:port"},
+		{"every interface", func(f *File) { f.Listeners[0].Listen = "0.0.0.0:27117" }, "must be a loopback IP address"},
+		{"no host", func(f *File) { f.Listeners[0].Listen = ":27117" }, "must be a loopback IP address"},
+		{"another host", func(f *File) { f.Listeners[0].Listen = "example.com:27117" }, "must be a loopback IP address"},
 		{"one address twice", func(f *File) { f.Listeners = append(f.Listeners, f.Listeners[0]) }, "is used twice"},
 	}
 	for _, tt := range tests {
@@ -168,7 +175,7 @@ func TestTokenWithoutLogin(t *testing.T) {
 	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
-			fmt.Fprintf(w, `{"authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host)
+			fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
 		case "/token":
 			_ = r.ParseForm()
 			if r.PostForm.Get("refresh_token") != "good" {
@@ -195,12 +202,6 @@ func TestTokenWithoutLogin(t *testing.T) {
 			t.Errorf("%s: token %q, err %v, browser opened %d times", tt.name, tok, err, opened)
 		}
 	}
-	// A login in another process stores a new refresh token; memory still holds the revoked one.
-	c := New(Options{Issuer: issuer.URL, ClientID: "cli", Store: memStore{"k": "good"}, StoreKey: "k"}, slog.New(slog.DiscardHandler))
-	c.refreshed = "revoked"
-	if tok, err := c.TokenWithoutLogin(context.Background()); err != nil || tok == "" {
-		t.Errorf("newer stored login: %q, %v", tok, err)
-	}
 	// A refresh that fails and turns into a browser login while an HTTP request waits for the lock.
 	refreshing := make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +213,7 @@ func TestTokenWithoutLogin(t *testing.T) {
 	}))
 	defer slow.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	c = New(Options{Issuer: slow.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": "revoked"}, StoreKey: "k",
+	c := New(Options{Issuer: slow.URL, ClientID: "cli", CallbackPort: 0, Store: memStore{"k": "revoked"}, StoreKey: "k",
 		OpenBrowser: func(string) error { return nil }}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	done := make(chan struct{})
 	go func() { _, _ = c.Token(ctx); close(done) }()
@@ -299,5 +300,92 @@ func TestAddEnv(t *testing.T) {
 				t.Errorf("after remove: %+v", got)
 			}
 		})
+	}
+}
+
+// TestStoreDecides: while connect runs, `ls`, `login` and `logout` run in processes of their own. Its
+// next token comes from what they left in the keychain, and from memory only when saving failed.
+func TestStoreDecides(t *testing.T) {
+	n := 0
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token" {
+			fmt.Fprintf(w, `{"issuer":"http://%s","authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`, r.Host, r.Host, r.Host)
+			return
+		}
+		// Refresh tokens rotate: "<who>-<n>" gives an access token of who and "<who>-<n+1>".
+		_ = r.ParseForm()
+		who, _, ok := strings.Cut(r.PostForm.Get("refresh_token"), "-")
+		if !ok {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		n++
+		fmt.Fprintf(w, `{"access_token":"access of %s %d","refresh_token":"%s-%d","expires_in":3600}`, who, n, who, n)
+	}))
+	defer issuer.Close()
+	process := func(store TokenStore) *Connector {
+		return New(Options{Issuer: issuer.URL, ClientID: "cli", Store: store, StoreKey: "k"}, slog.New(slog.DiscardHandler))
+	}
+	get := func(c *Connector) string {
+		t.Helper()
+		tok, err := c.TokenWithoutLogin(context.Background())
+		if err != nil {
+			return err.Error()
+		}
+		return tok
+	}
+	store := memStore{"k": "alice-0"}
+	connect := process(store)
+	first := get(connect)
+	if first != "access of alice 1" || get(connect) != first {
+		t.Fatalf("connect: %q, then %q; want one cached token", first, get(connect))
+	}
+	if ls := get(process(store)); ls != "access of alice 2" {
+		t.Fatalf("ls: %q", ls)
+	}
+	if got := get(connect); !strings.HasPrefix(got, "access of alice") || store["k"] != "alice-3" {
+		t.Errorf("after ls: %q, stored %s", got, store["k"])
+	}
+	store["k"] = "bob-0"
+	if got := get(connect); !strings.HasPrefix(got, "access of bob") {
+		t.Errorf("after a login as bob: %q", got)
+	}
+	delete(store, "k")
+	if got := get(connect); got != ErrLoginRequired.Error() {
+		t.Errorf("after logout: %q", got)
+	}
+
+	readOnly := &refusingStore{memStore{"k": "alice-0"}}
+	connect = process(readOnly)
+	get(connect)
+	connect.access = ""
+	if got := get(connect); !strings.HasPrefix(got, "access of alice") || !strings.HasPrefix(connect.unsaved, "alice-") || connect.unsaved == "alice-0" {
+		t.Errorf("a store that saves nothing: %q, in memory %q", got, connect.unsaved)
+	}
+}
+
+type refusingStore struct{ memStore }
+
+func (*refusingStore) Set(string, string) error { return errors.New("keychain locked") }
+
+// TestDiscover: the login code and the refresh token go only to https addresses of the issuer asked for.
+func TestDiscover(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) }))
+	defer srv.Close()
+	doc := func(issuer, token string) string {
+		return fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":"https://a.example.com/authorize","token_endpoint":%q}`, issuer, token)
+	}
+	for name, tt := range map[string]struct{ body, err string }{
+		"valid":             {doc(srv.URL, "https://a.example.com/token"), ""},
+		"another issuer":    {doc("https://evil.example.org", "https://a.example.com/token"), "calls itself"},
+		"no issuer":         {doc("", "https://a.example.com/token"), "calls itself"},
+		"plain token URL":   {doc(srv.URL, "http://a.example.com/token"), "token_endpoint: http://a.example.com must use https"},
+		"missing token URL": {doc(srv.URL, ""), "token_endpoint"},
+	} {
+		body = tt.body
+		if _, err := discover(context.Background(), srv.URL); (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) {
+			t.Errorf("%s: %v, want %q", name, err, tt.err)
+		}
 	}
 }

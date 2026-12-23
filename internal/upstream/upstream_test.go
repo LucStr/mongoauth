@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/LucStr/mongoauth/internal/config"
+	"github.com/LucStr/mongoauth/internal/rbac"
 	"github.com/LucStr/mongoauth/internal/topology"
 )
 
@@ -64,6 +65,47 @@ func TestObserve(t *testing.T) {
 		raw, _ := bson.Marshal(tt.hello)
 		if got := Observe(raw).Role; got != tt.want {
 			t.Errorf("%s: %s", tt.name, got)
+		}
+	}
+}
+
+// TestCompareAccess: entries of one resource add up, anything beyond or below the profile is named.
+func TestCompareAccess(t *testing.T) {
+	on := func(db, coll string, actions ...string) bson.D {
+		return bson.D{{Key: "resource", Value: bson.D{{Key: "db", Value: db}, {Key: "collection", Value: coll}}}, {Key: "actions", Value: actions}}
+	}
+	role := func(name, db string) bson.D { return bson.D{{Key: "role", Value: name}, {Key: "db", Value: db}} }
+	reply := func(roles, privileges bson.A) bson.Raw {
+		b, err := bson.Marshal(bson.D{{Key: "authInfo", Value: bson.D{{Key: "authenticatedUsers", Value: bson.A{bson.D{{Key: "user", Value: "u"}}}},
+			{Key: "authenticatedUserRoles", Value: roles}, {Key: "authenticatedUserPrivileges", Value: privileges}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	write := rbac.Write("orders")
+	tests := []struct {
+		name              string
+		profile           rbac.Profile
+		roles, privileges bson.A
+		err               string
+	}{
+		{"one entry", write, nil, bson.A{on("orders", "", WriteActions...)}, ""},
+		{"an entry per action", write, nil, bson.A{on("orders", "", WriteActions[:2]...), on("orders", "", WriteActions[2:]...), on("orders", "", "find")}, ""},
+		{"one more action", write, nil, bson.A{on("orders", "", WriteActions...), on("orders", "", "dropCollection")}, "too much: dropCollection"},
+		{"one action less", write, nil, bson.A{on("orders", "", WriteActions[1:]...)}, "missing: find"},
+		{"nothing", write, nil, nil, "missing: find, insert, listCollections"},
+		{"another database", write, nil, bson.A{on("orders", "", WriteActions...), on("catalog", "", "find")}, "more than database orders"},
+		{"a collection of it", write, nil, bson.A{on("orders", "", WriteActions...), on("orders", "items", "find")}, "more than database orders"},
+		{"every database", write, nil, bson.A{on("", "", WriteActions...)}, "more than database orders"},
+		{"the cluster", write, nil, bson.A{on("orders", "", WriteActions...), bson.D{{Key: "resource", Value: bson.D{{Key: "cluster", Value: true}}}, {Key: "actions", Value: bson.A{"inprog"}}}}, "more than database orders"},
+		{"reader", rbac.Read, bson.A{role("read", "orders"), role("read", "catalog")}, nil, ""},
+		{"reader of a database more", rbac.Read, bson.A{role("read", "orders"), role("read", "catalog"), role("read", "hidden")}, nil, "too much: read on hidden"},
+	}
+	for _, tt := range tests {
+		err := compareAccess(reply(tt.roles, tt.privileges), tt.profile, []string{"catalog", "orders"})
+		if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) {
+			t.Errorf("%s: %v, want %q", tt.name, err, tt.err)
 		}
 	}
 }

@@ -105,7 +105,8 @@ type Connector struct {
 }
 
 const (
-	dialTimeout      = 15 * time.Second
+	// dialTimeout is below the 5 s for which clients with the printed URIs wait, so they read the reason.
+	dialTimeout      = 4 * time.Second
 	handshakeTimeout = 30 * time.Second
 	maxFirstMessage  = 64 << 10
 )
@@ -186,7 +187,7 @@ func (c *Connector) Run(ctx context.Context, listeners []connect.Listener) error
 	errs := make(chan error, len(lns))
 	for i, ln := range lns {
 		l := listeners[i]
-		c.log.Info("ready", "env", l.Env, "profile", l.Profile, "uri", l.URI())
+		c.log.Info("listening", "env", l.Env, "profile", l.Profile, "uri", l.URI())
 		go func() { errs <- c.Serve(ctx, ln, c.Env(l.Env), l.Profile) }()
 	}
 	go c.LogInMissing(ctx)
@@ -198,11 +199,14 @@ func (c *Connector) Run(ctx context.Context, listeners []connect.Listener) error
 	return err
 }
 
-// Serve accepts clients on ln until ctx ends and returns once every connection is closed.
+// Serve accepts clients on ln until ctx ends or accepting fails, then cuts every connection and
+// returns once they are closed.
 func (c *Connector) Serve(ctx context.Context, ln net.Listener, e *Env, profile string) error {
-	defer context.AfterFunc(ctx, func() { ln.Close() })()
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { ln.Close() })()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -227,7 +231,7 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 	refuse := func(r wire.Refusal, msg string) {
 		c.log.Warn("connection refused", "env", e.Name, "profile", profile, "reason", msg)
 		if first != nil {
-			c.refuse(conn, first.Refuse(r, msg))
+			first.Reject(conn, conn, r, msg)
 		}
 	}
 	if err != nil {
@@ -241,18 +245,18 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 		return
 	}
 	// The client may be gone long before a stalled issuer or serve answers.
-	ctx, cancel := context.WithTimeout(ctx, c.HandshakeTimeout)
+	setup, cancel := context.WithTimeout(ctx, c.HandshakeTimeout)
 	defer cancel()
-	tok, err := e.token(ctx)
+	tok, err := e.token(setup)
 	if err != nil {
 		refuse(wire.AuthenticationFailed, "mongoauth connect: "+err.Error())
 		return
 	}
-	up, br, err := e.open(ctx, profile, tok)
+	up, br, err := e.open(setup, profile, tok)
 	if err != nil {
 		code := wire.HostUnreachable
 		if he := (*httpError)(nil); errors.As(err, &he) {
-			code = he.refusal()
+			code = wire.ForStatus(he.status)
 		} else {
 			err = fmt.Errorf("mongoauth connect: cannot reach %s: %w", e.Server.Host, err)
 		}
@@ -260,10 +264,12 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn, e *Env, profile s
 		return
 	}
 	defer up.Close()
+	defer context.AfterFunc(ctx, func() { up.Close() })()
 	if _, err := up.Write(first.Raw); err != nil {
 		refuse(wire.HostUnreachable, "mongoauth connect: "+e.Server.Host+" closed the connection")
 		return
 	}
+	_ = up.SetDeadline(time.Time{})
 	_ = conn.SetDeadline(time.Time{})
 	splice(conn, up, br)
 }
@@ -276,21 +282,8 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
-func (e *httpError) refusal() wire.Refusal {
-	switch e.status {
-	case http.StatusUnauthorized:
-		return wire.AuthenticationFailed
-	case http.StatusForbidden:
-		return wire.Unauthorized
-	case http.StatusTooManyRequests:
-		return wire.TooManyConnections
-	case http.StatusBadRequest:
-		return wire.BadValue
-	}
-	return wire.HostUnreachable
-}
-
 // open upgrades a new connection to serve for profile; the reader holds what followed the answer.
+// The connection keeps its handshake deadline, which the caller clears after its first write.
 func (e *Env) open(ctx context.Context, profile, tok string) (net.Conn, *bufio.Reader, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
@@ -327,7 +320,6 @@ func (e *Env) open(ctx context.Context, profile, tok string) (net.Conn, *bufio.R
 		defer conn.Close()
 		return nil, nil, &httpError{resp.StatusCode, errorBody(resp)}
 	}
-	_ = conn.SetDeadline(time.Time{})
 	return conn, br, nil
 }
 
@@ -338,19 +330,6 @@ func errorBody(resp *http.Response) string {
 		return "mongoauth: the server answered " + resp.Status
 	}
 	return body.Error
-}
-
-// refuse answers the first message, half-closes and drains, so the client reads the reason instead
-// of a reset.
-func (c *Connector) refuse(conn net.Conn, msg []byte) {
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write(msg); err != nil {
-		return
-	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
-	}
-	_, _ = io.Copy(io.Discard, conn)
 }
 
 // splice copies both ways until either side closes, then closes both.

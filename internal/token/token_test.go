@@ -120,3 +120,42 @@ func TestUnknownKeyRefetch(t *testing.T) {
 		}
 	}
 }
+
+// TestKeySetWithoutKeys: an issuer that serves an empty set, or one with no usable key, does not
+// take away the keys that work.
+func TestKeySetWithoutKeys(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	bodies := make(chan any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(<-bodies) }))
+	defer srv.Close()
+	set := &keySet{url: srv.URL}
+	bodies <- jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}}
+	if _, err := set.fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]any{"empty": map[string]any{"keys": []any{}}, "encryption key only": map[string]any{"keys": []any{
+		jose.JSONWebKey{Key: &key.PublicKey, KeyID: "k2", Algorithm: "RSA-OAEP", Use: "enc"}}}, "no list": map[string]any{}} {
+		set.failedAt = time.Time{}
+		bodies <- body
+		if _, err := set.fetch(context.Background()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if !set.knows("k1") {
+			t.Fatalf("%s: the working key is gone", name)
+		}
+	}
+}
+
+// TestDiscoveryTimeout: an issuer that accepts and never answers does not hold the first attempt forever.
+func TestDiscoveryTimeout(t *testing.T) {
+	previous := discoverTimeout
+	discoverTimeout = 50 * time.Millisecond
+	defer func() { discoverTimeout = previous }()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer srv.Close()
+	defer close(release)
+	if err := NewVerifier(config.OIDC{Issuer: srv.URL}).discover(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err %v, want a timeout", err)
+	}
+}

@@ -45,5 +45,4 @@ instances:                          # exactly one
   - name: main                                        # required
     uri: mongodb+srv://cluster0-pl-0.abcde.example.com   # required: or mongodb://a.example.com:27017,b.example.com:27017
     credentialsFile: /etc/mongoauth/credentials/main.json   # required: {"databases": [...], "users": {"read": {"username", "password"}, "write:<db>": {...}}}
-    tlsMode: verify-full                              # or verify-ca (skips the host name check only)
     # caFile: /etc/mongoauth/upstream-ca.pem          # default: system roots

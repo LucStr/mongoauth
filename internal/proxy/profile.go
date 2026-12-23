@@ -26,10 +26,12 @@ type profile struct {
 	mu  sync.Mutex
 	ok  bool
 	err error
+	// cuts are the open connections, each with what ends it.
+	cuts map[*func(string)]bool
 }
 
 func newProfile(name rbac.Profile, creds *upstream.Login, err error) *profile {
-	p := &profile{name: name, role: topology.Secondary, login: creds, loginErr: err, err: errors.New("not checked yet")}
+	p := &profile{name: name, role: topology.Secondary, login: creds, loginErr: err, err: errors.New("not checked yet"), cuts: map[*func(string)]bool{}}
 	if _, write := name.Database(); write {
 		p.role = topology.Primary
 	}
@@ -42,12 +44,40 @@ func (p *profile) state() (bool, error) {
 	return p.ok, p.err
 }
 
+// set records a check. Closing an open profile cuts its connections.
 func (p *profile) set(ok bool, err error) (changed bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	changed = p.ok != ok
 	p.ok, p.err = ok, err
+	var cuts []func(string)
+	if !ok {
+		for cut := range p.cuts {
+			cuts = append(cuts, *cut)
+		}
+		clear(p.cuts)
+	}
+	p.mu.Unlock()
+	for _, cut := range cuts {
+		cut("the profile failed its check")
+	}
 	return changed
+}
+
+var errProfileClosed = errors.New("the profile was closed while connecting")
+
+// join adds a connection under the lock that closes p, so none slips past a failed check.
+func (p *profile) join(cut func(reason string)) (leave func(), err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.ok {
+		return nil, errProfileClosed
+	}
+	p.cuts[&cut] = true
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.cuts, &cut)
+	}, nil
 }
 
 // upstreamConn is a logged-in connection to a member.
@@ -60,9 +90,6 @@ type upstreamConn struct {
 
 // open connects to the member serving p, checks its role in its own hello answer and logs in.
 func (s *Server) open(ctx context.Context, p *profile, hello bson.D) (*upstreamConn, error) {
-	if p.loginErr != nil {
-		return nil, p.loginErr
-	}
 	node, err := s.topo.Select(p.role)
 	if err != nil {
 		return nil, err
@@ -108,6 +135,7 @@ func (s *Server) check(ctx context.Context, p *profile) error {
 		return err
 	}
 	defer c.Close()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
 	return upstream.CheckAccess(c, p.name, s.databases)
 }
 
@@ -119,8 +147,14 @@ const (
 )
 
 // watch checks p until ctx ends: closed until the first pass, then closed only after
-// failuresToRefuse failures in a row; one pass opens it again.
+// failuresToRefuse rejections in a row; one pass opens it again. A member that cannot be reached or
+// changes role proves nothing about p, so an open profile then stays open and is checked again soon.
 func (s *Server) watch(ctx context.Context, p *profile) {
+	if p.loginErr != nil {
+		p.set(false, p.loginErr)
+		s.log.Error("profile refused", "profile", string(p.name), "error", p.loginErr)
+		return
+	}
 	first := time.Duration(s.cfg.Limits.CheckRetry)
 	fails, retry := 0, first
 	for {
@@ -135,12 +169,18 @@ func (s *Server) watch(ctx context.Context, p *profile) {
 				s.log.Info("profile open", "profile", string(p.name))
 			}
 		} else {
-			fails++
+			if errors.Is(err, upstream.ErrRejected) {
+				fails++
+			}
 			wasOK, before := p.state()
 			if ok := wasOK && fails < failuresToRefuse; !ok {
 				p.set(false, err)
-				if wasOK || before == nil || before.Error() != err.Error() {
+				switch {
+				case !wasOK && before.Error() == err.Error():
+				case errors.Is(err, upstream.ErrRejected):
 					s.log.Error("profile refused", "profile", string(p.name), "error", err, "failures", fails)
+				default:
+					s.log.Warn("profile not checked", "profile", string(p.name), "error", err)
 				}
 				next, retry = retry, min(2*retry, retryGrowth*first)
 			} else {

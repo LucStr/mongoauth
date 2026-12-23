@@ -3,7 +3,6 @@
 package upstream
 
 import (
-	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -98,6 +97,17 @@ func Observe(hello bson.Raw) topology.Observation {
 	return o
 }
 
+// ErrRejected marks an answer that proves a profile's login or rights wrong, unlike a member that
+// could not be reached or was changing role.
+var ErrRejected = errors.New("rejected")
+
+func rejected(err error) error {
+	if ce := (*wire.CommandError)(nil); errors.As(err, &ce) && !ce.NodeState() {
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	return err
+}
+
 // Prober polls members, each over one connection it keeps open.
 type Prober struct {
 	TLS   *tls.Config
@@ -143,6 +153,18 @@ func (p *Prober) keep(addr string, conn net.Conn) {
 	p.conns[addr] = conn
 }
 
+// Retain closes the kept connections to members that are not in addrs.
+func (p *Prober) Retain(addrs []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for addr, c := range p.conns {
+		if !slices.Contains(addrs, addr) {
+			c.Close()
+			delete(p.conns, addr)
+		}
+	}
+}
+
 // Close closes the kept connections; call it after the last Poll returned.
 func (p *Prober) Close() {
 	p.mu.Lock()
@@ -179,7 +201,7 @@ func (l *Login) Authenticate(conn net.Conn) error {
 	for range 4 {
 		reply, err := wire.Run(conn, cmd)
 		if err != nil {
-			return err
+			return rejected(err)
 		}
 		_, payload, ok := reply.Lookup("payload").BinaryOK()
 		if !ok {
@@ -187,12 +209,12 @@ func (l *Login) Authenticate(conn net.Conn) error {
 		}
 		if !conv.Done() {
 			if out, err = conv.Step(string(payload)); err != nil {
-				return errors.New("the server's SCRAM answer is not valid for this password")
+				return fmt.Errorf("%w: the server's SCRAM answer is not valid for this password", ErrRejected)
 			}
 		}
 		if done, _ := reply.Lookup("done").BooleanOK(); done {
 			if !conv.Valid() {
-				return errors.New("the server did not prove that it knows the password")
+				return fmt.Errorf("%w: the server did not prove that it knows the password", ErrRejected)
 			}
 			return nil
 		}
@@ -214,8 +236,15 @@ type dbRole struct {
 func CheckAccess(conn net.Conn, p rbac.Profile, databases []string) error {
 	reply, err := wire.Run(conn, bson.D{{Key: "connectionStatus", Value: 1}, {Key: "showPrivileges", Value: true}})
 	if err != nil {
-		return err
+		return rejected(err)
 	}
+	if err := compareAccess(reply, p, databases); err != nil {
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	return nil
+}
+
+func compareAccess(reply bson.Raw, p rbac.Profile, databases []string) error {
 	var status struct {
 		AuthInfo struct {
 			Users      []bson.Raw `bson:"authenticatedUsers"`
@@ -247,17 +276,18 @@ func CheckAccess(conn net.Conn, p rbac.Profile, databases []string) error {
 		}
 		return nil
 	}
-	if len(info.Privileges) != 1 {
-		return fmt.Errorf("the user holds privileges on %d resources, want only database %s", len(info.Privileges), db)
+	// Entries for one resource add up; any other resource is too much.
+	var actions []string
+	for _, priv := range info.Privileges {
+		els, err := priv.Resource.Elements()
+		rdb, okDB := priv.Resource.Lookup("db").StringValueOK()
+		coll, okColl := priv.Resource.Lookup("collection").StringValueOK()
+		if err != nil || len(els) != 2 || !okDB || !okColl || rdb != db || coll != "" {
+			return fmt.Errorf("the user holds privileges on more than database %s as a whole", db)
+		}
+		actions = append(actions, priv.Actions...)
 	}
-	els, err := info.Privileges[0].Resource.Elements()
-	resource := info.Privileges[0].Resource
-	rdb, okDB := resource.Lookup("db").StringValueOK()
-	coll, okColl := resource.Lookup("collection").StringValueOK()
-	if err != nil || len(els) != 2 || !okDB || !okColl || rdb != db || coll != "" {
-		return fmt.Errorf("the user's privileges are not on database %s as a whole", db)
-	}
-	if extra, missing := diff(info.Privileges[0].Actions, WriteActions); len(extra)+len(missing) > 0 {
+	if extra, missing := diff(actions, WriteActions); len(extra)+len(missing) > 0 {
 		return fmt.Errorf("the user's actions on %s are not the expected ones%s", db, describe(extra, missing))
 	}
 	return nil
@@ -285,8 +315,8 @@ func describe(extra, missing []string) string {
 		list []string
 	}{{"too much", extra}, {"missing", missing}} {
 		if len(p.list) > 0 {
-			slices.SortFunc(p.list, cmp.Compare[string])
-			s += "; " + p.what + ": " + strings.Join(p.list, ", ")
+			slices.Sort(p.list)
+			s += "; " + p.what + ": " + strings.Join(slices.Compact(p.list), ", ")
 		}
 	}
 	return s

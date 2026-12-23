@@ -9,6 +9,6 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/mongoauth /usr/local/bin/mongoauth
-USER nonroot:nonroot
-EXPOSE 9440 8443 8080
+USER 65532:65532
+EXPOSE 8443 8080
 ENTRYPOINT ["mongoauth"]

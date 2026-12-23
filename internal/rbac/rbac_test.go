@@ -58,6 +58,7 @@ func TestLint(t *testing.T) {
 		{"bad subject kind", role("x", "") + binding("b", "x", "{kind: ServiceAccount, name: a}"), nil, []string{"must be User or Group"}},
 		{"wrong apiVersion and kind", "apiVersion: chauth.dev/v1alpha1\nkind: ChRole\nmetadata: {name: x}\nspec: {}\n", nil,
 			[]string{"a.yaml:1: apiVersion must be mongoauth.dev/v1alpha1", "a.yaml:2: kind must be MongoRole or MongoRoleBinding"}},
+		{"a field given twice", header + "kind: MongoRole\nmetadata: {name: x}\nspec:\n  rows: []\n  rows: [{identifier: '*', actions: [write]}]\n", nil, []string{"a.yaml:6: field spec.rows is given twice"}},
 		{"empty file", "# nothing\n---\n", nil, []string{"a.yaml:1: file has no MongoRole or MongoRoleBinding"}},
 		{"broken YAML", header + "kind: MongoRole\nmetadata: {name: x\n", nil, []string{"a.yaml:2: yaml: line 2:"}},
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/LucStr/mongoauth/internal/api"
+	"github.com/LucStr/mongoauth/internal/config"
 	"github.com/LucStr/mongoauth/internal/rbac"
 )
 
@@ -119,6 +121,8 @@ func (f *File) Validate() error {
 		case t.Login == "browser":
 			if t.Issuer == "" || t.ClientID == "" {
 				errs = append(errs, fmt.Errorf("environment %s: a browser login needs issuer and clientId", name))
+			} else if err := config.CheckIssuerURL(t.Issuer); err != nil {
+				errs = append(errs, fmt.Errorf("environment %s: token.issuer: %w", name, err))
 			}
 			var rows []json.RawMessage
 			if json.Unmarshal(t.AuthorizationDetails, &rows) != nil || rows == nil {
@@ -135,8 +139,8 @@ func (f *File) Validate() error {
 		if f.Environments[l.Env] == nil {
 			errs = append(errs, fmt.Errorf("listeners[%d]: no environment %q", i, l.Env))
 		}
-		if !loopback(l.Listen) {
-			errs = append(errs, fmt.Errorf("listeners[%d]: listen %q must be a loopback host:port; the connector serves this machine only", i, l.Listen))
+		if err := checkListen(l.Listen); err != nil {
+			errs = append(errs, fmt.Errorf("listeners[%d]: listen %q %w", i, l.Listen, err))
 		}
 		if seen[l.Listen] {
 			errs = append(errs, fmt.Errorf("listeners[%d]: %s is used twice", i, l.Listen))
@@ -149,13 +153,17 @@ func (f *File) Validate() error {
 	return errors.Join(errs...)
 }
 
-func loopback(addr string) bool {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return false
+// checkListen wants a numeric loopback address, since a hosts file decides what a name means, and a
+// port that is not MongoDB's own: a client given an empty URI connects to 27017.
+func checkListen(addr string) error {
+	ap, err := netip.ParseAddrPort(addr)
+	switch {
+	case err != nil || !ap.Addr().IsLoopback() || ap.Port() == 0:
+		return errors.New("must be a loopback IP address with a port, such as 127.0.0.1:27117; the connector serves this machine only")
+	case ap.Port() == 27017:
+		return errors.New("must not use port 27017, where a client without an address connects")
 	}
-	ip := net.ParseIP(host)
-	return host == "localhost" || ip != nil && ip.IsLoopback()
+	return nil
 }
 
 // KeychainKey names an environment's refresh token in the OS keychain.

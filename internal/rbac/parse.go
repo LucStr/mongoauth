@@ -142,6 +142,10 @@ func (p *parser) fields(n *yaml.Node, path string, allowed ...string) map[string
 			p.errorf(k, "unknown field %s.%s", path, k.Value)
 			continue
 		}
+		if _, twice := out[k.Value]; twice {
+			p.errorf(k, "field %s.%s is given twice", path, k.Value)
+			continue
+		}
 		out[k.Value] = v
 	}
 	return out

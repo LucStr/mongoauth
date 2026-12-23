@@ -72,20 +72,21 @@ func Enforceable(row rar.Row) error {
 }
 
 // Allows returns nil when the bindings' rows and the token's rows both cover p completely, more
-// specific rows included; otherwise ErrNoBinding or ErrTokenRows with what is missing.
+// specific rows included, so that their intersection does; otherwise ErrNoBinding or ErrTokenRows.
 func Allows(p Profile, bound, token []rar.Row) error {
-	if rar.Covers(rar.Resolve(bound, token), p.needs()) == nil {
-		return nil
-	}
 	if rar.Covers(bound, p.needs()) != nil {
 		return ErrNoBinding
+	}
+	missing := rar.Covers(token, p.needs())
+	if missing == nil {
+		return nil
 	}
 	for _, row := range token {
 		if err := Enforceable(row); err != nil && relevant(p, row) {
 			return fmt.Errorf("%w: %w", ErrTokenRows, err)
 		}
 	}
-	return fmt.Errorf("%w: %w", ErrTokenRows, rar.Covers(token, p.needs()))
+	return fmt.Errorf("%w: %w", ErrTokenRows, missing)
 }
 
 // relevant reports whether row touches what p gives, so its refusal explains p's.

@@ -1,0 +1,8 @@
+mongoauth
+Copyright 2026 The mongoauth Authors
+
+This product includes code derived from chauth (https://github.com/LucStr/chauth) and, through it,
+pgauth (https://github.com/LucStr/pgauth), both licensed under the Apache License, Version 2.0:
+token verification, the role and role-binding format with its loader and lint, the connector's
+browser login, keychain, token file and service install, the serve and connect commands, and the
+telemetry setup.

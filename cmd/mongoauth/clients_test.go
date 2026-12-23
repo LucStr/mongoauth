@@ -60,7 +60,7 @@ func TestClients(t *testing.T) {
 	script := map[string]string{
 		"read":        `print(db.getSiblingDB("orders").items.find().toArray().length)`,
 		"write":       `print(db.getSiblingDB("orders").mongosh.insertOne({by: "mongosh"}).acknowledged ? "acknowledged" : "lost")`,
-		"transaction": `const s = db.getMongo().startSession(); s.withTransaction(() => { const c = s.getDatabase("orders").mongosh; c.insertOne({n: 1}); c.insertOne({n: 2}) }); print("committed")`,
+		"transaction": `const s = db.getMongo().startSession(); s.withTransaction(() => { const c = s.getDatabase("orders").mongosh_tx; c.insertOne({n: 1}); c.insertOne({n: 2}) }); print("committed")`,
 		"refused":     `print("not refused")`,
 	}
 	clients := []struct {

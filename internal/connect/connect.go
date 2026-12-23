@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,9 +72,10 @@ type Connector struct {
 	disc      *discovery
 	access    string
 	accessExp time.Time
-	// refreshed is the latest refresh token; without a working Store it is the only copy.
-	refreshed   string
-	storeWarned bool
+	// saved is the refresh token this process last read from or wrote to Store. unsaved is one Store
+	// refused, and then the only copy.
+	saved, unsaved string
+	storeWarned    bool
 	// loggingIn is read without mu: a browser login holds mu for minutes.
 	loggingIn atomic.Bool
 }
@@ -90,7 +90,7 @@ func New(opts Options, log *slog.Logger) *Connector {
 // Login runs the browser login now, ignoring any stored refresh token, and keeps its tokens.
 func (c *Connector) Login(ctx context.Context) error {
 	c.mu.Lock()
-	c.access, c.refreshed = "", ""
+	c.access, c.saved, c.unsaved = "", "", ""
 	c.mu.Unlock()
 	// A store that cannot delete cannot keep the new token either; Set's failure is the one warning.
 	_ = c.opts.Store.Delete(c.opts.StoreKey)
@@ -130,6 +130,17 @@ func (c *Connector) TokenWithoutLogin(ctx context.Context) (string, error) {
 
 // token needs c.mu held.
 func (c *Connector) token(ctx context.Context, interactive bool) (string, error) {
+	refreshToken := c.unsaved
+	if refreshToken == "" {
+		// Store decides: another process may have logged in again, refreshed or logged out.
+		stored, err := c.opts.Store.Get(c.opts.StoreKey)
+		if err == nil || errors.Is(err, keyring.ErrNotFound) {
+			if stored != c.saved {
+				c.access, c.saved = "", stored
+			}
+			refreshToken = stored
+		}
+	}
 	if c.access != "" && time.Until(c.accessExp) > accessMargin {
 		return c.access, nil
 	}
@@ -142,12 +153,7 @@ func (c *Connector) token(ctx context.Context, interactive bool) (string, error)
 	}
 	var tok *tokenResponse
 	var err error
-	// The store may hold a newer token than memory: `mongoauth login` runs in its own process.
-	stored, _ := c.opts.Store.Get(c.opts.StoreKey)
-	for _, refreshToken := range slices.Compact([]string{c.refreshed, stored}) {
-		if refreshToken == "" || tok != nil {
-			continue
-		}
+	if refreshToken != "" {
 		if tok, err = c.refresh(ctx, c.disc, refreshToken); err != nil {
 			c.log.Info("refresh failed", "error", err, "browser_login", interactive)
 		}
@@ -166,10 +172,14 @@ func (c *Connector) token(ctx context.Context, interactive bool) (string, error)
 	c.access = tok.AccessToken
 	c.accessExp = accessExpiry(tok, time.Now())
 	if tok.RefreshToken != "" {
-		c.refreshed = tok.RefreshToken
-		if err := c.opts.Store.Set(c.opts.StoreKey, tok.RefreshToken); err != nil && !c.storeWarned {
-			c.storeWarned = true
-			c.log.Warn(cmp.Or(c.opts.MemoryOnlyWarning, ConnectMemoryOnly), "error", err)
+		if err := c.opts.Store.Set(c.opts.StoreKey, tok.RefreshToken); err != nil {
+			c.saved, c.unsaved = "", tok.RefreshToken
+			if !c.storeWarned {
+				c.storeWarned = true
+				c.log.Warn(cmp.Or(c.opts.MemoryOnlyWarning, ConnectMemoryOnly), "error", err)
+			}
+		} else {
+			c.saved, c.unsaved = tok.RefreshToken, ""
 		}
 	}
 	return c.access, nil
